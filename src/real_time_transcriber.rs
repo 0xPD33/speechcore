@@ -21,6 +21,8 @@ use crate::transcription_stats::TranscriptionStats;
 
 /// Longest wait for a stopped manual session's transcript; a backstop only.
 const MANUAL_TRANSCRIPT_WAIT: Duration = Duration::from_secs(600);
+/// Longest time the mic stays open after Stop while the speaker still talks.
+const MAX_STOP_TAIL: Duration = Duration::from_millis(500);
 
 /// Transcription mode enumeration
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +61,51 @@ pub struct TranscriptionMessage {
     pub text: String,
     pub session_id: Option<String>,
     pub is_final: bool,
+    /// Interim only: words after `text` that the model may still change.
+    pub tentative: String,
+    /// The audio and chunk details of a manual session, on its final message,
+    /// when `ManualModeConfig::record_sessions` is on.
+    pub record: Option<Arc<SessionRecord>>,
+}
+
+/// One manual session as the model heard it.
+#[derive(Clone)]
+pub struct SessionRecord {
+    /// The whole session as 16-bit PCM.
+    pub audio: Vec<i16>,
+    pub sample_rate: u32,
+    /// Display name of the backend.
+    pub backend: String,
+    pub language: String,
+    /// Where the live VAD heard speech, in seconds. `None` when the VAD did not run.
+    pub speech: Option<Vec<(f64, f64)>>,
+    /// The transcribed chunks in order. Silent chunks are not transcribed.
+    pub chunks: Vec<ChunkRecord>,
+}
+
+impl std::fmt::Debug for SessionRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRecord")
+            .field(
+                "seconds",
+                &(self.audio.len() as f64 / self.sample_rate as f64),
+            )
+            .field("backend", &self.backend)
+            .field("chunks", &self.chunks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One backend call of a manual session.
+#[derive(Debug, Clone)]
+pub struct ChunkRecord {
+    /// Position in the session audio, in seconds.
+    pub start: f64,
+    pub end: f64,
+    /// The backend's text before post-processing.
+    pub raw_text: String,
+    pub text: String,
+    pub inference_secs: f32,
 }
 
 /// Live-audio events sent from the audio pipeline to the streaming worker.
@@ -171,6 +218,11 @@ pub enum ManualSessionCommand {
     /// the drain after Stop starts a new session instead of stopping again.
     Toggle,
     SwitchMode(TranscriptionMode),
+    /// Stops the session if it still records. The audio processor sends it
+    /// when a session stays silent for `silence_stop_secs`.
+    StopSilentSession {
+        session_id: String,
+    },
 }
 
 /// RAII guard to automatically reset finalizing flag when dropped
@@ -564,6 +616,18 @@ impl RealTimeTranscriber {
                                         ManualSessionCommand::StartSession { responder: None }
                                     }
                                 }
+                                ManualSessionCommand::StopSilentSession { session_id } => {
+                                    let recording_id = current_manual_session
+                                        .lock()
+                                        .as_ref()
+                                        .map(|session| session.session_id.clone());
+                                    // A late request must not stop a newer session.
+                                    if recording_id.as_deref() != Some(session_id.as_str()) {
+                                        continue;
+                                    }
+                                    tracing::info!("Stopping session {} after a long silence", session_id);
+                                    ManualSessionCommand::StopSession { responder: None }
+                                }
                                 cmd => cmd,
                             };
                             match cmd {
@@ -694,14 +758,7 @@ impl RealTimeTranscriber {
                                         let session_id_opt = match session_id_opt {
                                             Some(session_id) => {
                                                 session_ledger.lock().stopped(session_id.clone());
-                                                // Stop the audio stream FIRST (no more audio captured)
-                                                if let Err(e) = audio_capture.lock().stop_recording() {
-                                                    tracing::warn!("Warning: Failed to stop audio recording: {}", e);
-                                                }
-
-                                                // Keep recording=true to allow channel to drain into manual_audio_buffer
-                                                // Will be set to false inside async task after sleep
-
+                                                // The task below closes the mic once the last word ends.
                                                 Some(session_id)
                                             }
                                             None => {
@@ -745,6 +802,17 @@ impl RealTimeTranscriber {
                                                 let finalizing_guard =
                                                     FinalizingGuard::new(finalizing_manual_session.clone());
                                                 tokio::spawn(async move {
+                                                    // People press Stop while the last word still sounds.
+                                                    let tail_start = tokio::time::Instant::now();
+                                                    let talking = audio_processor.wait_until_quiet(MAX_STOP_TAIL).await;
+                                                    if let Err(e) = audio_capture_for_drain.lock().stop_recording() {
+                                                        tracing::warn!("Warning: Failed to stop audio recording: {}", e);
+                                                    }
+                                                    tracing::info!(
+                                                        "Stop: talking at stop: {}, mic closed after {} ms",
+                                                        talking,
+                                                        tail_start.elapsed().as_millis()
+                                                    );
 
                                                     // Wait for channel to drain using sample counters
                                                     let sent_count = audio_capture_for_drain.lock().get_samples_sent_count();
@@ -849,6 +917,9 @@ impl RealTimeTranscriber {
                                                 }
                                             } else {
                                                 tracing::warn!("Audio processor reference not available for manual transcription");
+                                                if let Err(e) = audio_capture.lock().stop_recording() {
+                                                    tracing::warn!("Warning: Failed to stop audio recording: {}", e);
+                                                }
                                                 Self::mark_processing_session_failed(
                                                     &processing_manual_session,
                                                     &session_id,
@@ -1017,8 +1088,9 @@ impl RealTimeTranscriber {
                                         _ => {}
                                     }
                                 }
-                                ManualSessionCommand::Toggle => {
-                                    unreachable!("Toggle is converted to Start or Stop above")
+                                ManualSessionCommand::Toggle
+                                | ManualSessionCommand::StopSilentSession { .. } => {
+                                    unreachable!("converted to Start or Stop above")
                                 }
                             }
                         } else {

@@ -82,12 +82,11 @@ Available features:
 
 | Feature | Enables |
 | --- | --- |
-| `runtime` | `SpeechEngine`, `RealTimeTranscriber`, audio processing, VAD runtime, model downloads, WAV debug output |
+| `runtime` | `SpeechEngine`, `RealTimeTranscriber`, audio processing, VAD runtime, model downloads |
 | `all-backends` | CTranslate2, Moonshine, Parakeet, Nemotron, and whisper.cpp backends |
 | `audio-capture` | PortAudio microphone capture |
 | `vad-silero` | Silero VAD via ONNX Runtime |
 | `model-downloads` | model cache and download helpers |
-| `wav-output` | WAV debug output via `hound` |
 | `backend-ctranslate2` | CTranslate2 backend via `ct2rs` |
 | `backend-moonshine` | Moonshine ONNX backend |
 | `backend-parakeet` | Parakeet ONNX backend |

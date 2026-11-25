@@ -31,11 +31,11 @@ ort = { version = "2.0.0-rc.10", features = ["ndarray"], optional = true }
 chrono = "0.4"
 num_cpus = "1"
 whisper-rs = { version = "0.16", optional = true }
-hound = { version = "3.5", optional = true }
 tokenizers = { version = "0.22", optional = true }
 tracing = "0.1"
 
 [dev-dependencies]
+hound = "3.5"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 [[example]]
@@ -44,7 +44,7 @@ required-features = ["runtime", "backend-whisper-cpp"]
 
 [features]
 default = []
-runtime = ["audio-capture", "model-downloads", "vad-silero", "wav-output"]
+runtime = ["audio-capture", "model-downloads", "vad-silero"]
 all-backends = [
     "backend-ctranslate2",
     "backend-moonshine",
@@ -55,7 +55,6 @@ all-backends = [
 audio-capture = ["dep:portaudio"]
 model-downloads = ["dep:reqwest", "dep:futures-util"]
 vad-silero = ["dep:ort", "dep:ndarray"]
-wav-output = ["dep:hound"]
 std = ["std_detect"]
 std_detect = []
 backend-ctranslate2 = ["dep:ct2rs"]

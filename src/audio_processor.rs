@@ -1,20 +1,97 @@
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
-use std::fs;
-use std::path::Path;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::Duration;
 
 use crate::config::{AudioProcessorConfig, SpeechConfig};
-use crate::real_time_transcriber::{StreamEvent, TranscriptionMode};
+use crate::real_time_transcriber::{ManualSessionCommand, StreamEvent, TranscriptionMode};
 use crate::silero_audio_processor::{AudioSegment, SileroVad, VadState};
 use crate::state::AudioVisualizationData;
 use crate::transcription_stats::TranscriptionStats;
 
 /// How much manual audio gathers before it goes to transcription as a part.
-const MANUAL_PART_SECONDS: usize = 10;
+/// Parts are short, so the live preview always has the newest audio.
+const MANUAL_PART_SAMPLES: usize = crate::config::SAMPLE_RATE / 2;
+/// Samples per live VAD frame.
+const VAD_FRAME: usize = 512;
+/// Non-speech frames (160 ms) after which the speaker counts as quiet.
+const QUIET_FRAMES: usize = 5;
+/// Speech frames (256 ms) in a row that count as talking for the silence
+/// stop, so a click or a cough does not keep a forgotten session open.
+const TALK_FRAMES: usize = 8;
+
+/// Samples of a manual part and its speech ranges, counted from its first sample.
+type ManualPart = (Vec<f32>, Option<Vec<Range<usize>>>);
+
+/// Audio of the current manual session not yet sent for transcription, and
+/// where the live VAD heard speech in the session.
+#[derive(Default)]
+struct ManualBuffer {
+    samples: Vec<f32>,
+    /// Session sample index of `samples[0]`.
+    start: usize,
+    /// Speech ranges in session samples. `None` when the VAD failed this session.
+    speech: Option<Vec<Range<usize>>>,
+    /// Speech frames in a row so far.
+    speech_run: usize,
+    /// Session sample index where the last talk ended.
+    last_talk: usize,
+    /// Frames the live VAD classified this session.
+    speech_frames_done: usize,
+    silence_stop_sent: bool,
+}
+
+impl ManualBuffer {
+    fn new_session() -> Self {
+        Self {
+            speech: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    /// Adds the VAD result of the next frames, which start at session sample `at`.
+    fn add_frames(&mut self, frames: &[bool], at: usize) {
+        for (i, &speaking) in frames.iter().enumerate() {
+            let frame = at + i * VAD_FRAME..at + (i + 1) * VAD_FRAME;
+            if speaking {
+                if let Some(speech) = &mut self.speech {
+                    match speech.last_mut() {
+                        Some(last) if last.end == frame.start => last.end = frame.end,
+                        _ => speech.push(frame.clone()),
+                    }
+                }
+                self.speech_run += 1;
+                if self.speech_run >= TALK_FRAMES {
+                    self.last_talk = frame.end;
+                }
+            } else {
+                self.speech_run = 0;
+            }
+        }
+    }
+
+    /// Takes the samples and their speech ranges, counted from the first sample.
+    fn take(&mut self) -> ManualPart {
+        let samples = std::mem::take(&mut self.samples);
+        let (start, end) = (self.start, self.start + samples.len());
+        self.start = end;
+        let speech = self.speech.as_mut().map(|ranges| {
+            let mut taken = Vec::new();
+            ranges.retain_mut(|range| {
+                if range.start < end {
+                    taken.push(range.start.max(start) - start..range.end.min(end) - start);
+                }
+                range.start = range.start.max(end);
+                range.end > end
+            });
+            taken
+        });
+        (samples, speech)
+    }
+}
 
 /// Handles audio processing and voice activity detection
 pub struct AudioProcessor {
@@ -31,22 +108,22 @@ pub struct AudioProcessor {
 
     // Manual mode fields
     transcription_mode: Arc<AtomicU8>,
-    /// Audio of the current session not yet sent for transcription.
-    manual_audio_buffer: Arc<Mutex<Vec<f32>>>,
-    /// Session length cap in samples; recording stops there.
+    manual_audio_buffer: Arc<Mutex<ManualBuffer>>,
+    /// Cap in samples on audio that waits for Stop; recording stops there.
+    /// Parts leave every `MANUAL_PART_SAMPLES`, so only `disable_chunking` reaches it.
     manual_buffer_max_size: usize,
-    /// Samples recorded in the current session, sent or not.
-    manual_session_samples: Arc<AtomicUsize>,
     /// Buffer length at which a part goes to transcription while recording.
     manual_part_samples: usize,
+    /// Session samples without talk after which the session stops; 0 = never.
+    silence_stop_samples: usize,
+    /// Live VAD frames since the speaker last spoke.
+    quiet_frames: Arc<AtomicUsize>,
     manual_session_tx: mpsc::Sender<crate::real_time_transcriber::ManualSessionCommand>,
 
     // Session tracking for preventing cross-session contamination
     current_session_id: Arc<RwLock<Option<String>>>,
 
     // Debug configuration
-    debug_config: crate::config::DebugConfig,
-
     sample_rate: usize,
 
     // Sample tracking for drain detection
@@ -68,7 +145,6 @@ impl AudioProcessor {
         stream_tx: mpsc::Sender<crate::real_time_transcriber::StreamEvent>,
         app_config: SpeechConfig,
     ) -> Self {
-        // Calculate manual buffer size from max_recording_duration_secs and sample_rate
         let manual_buffer_max_size = (app_config.manual_mode_config.max_recording_duration_secs
             as usize)
             * crate::config::SAMPLE_RATE;
@@ -77,11 +153,14 @@ impl AudioProcessor {
         let manual_part_samples = if app_config.manual_mode_config.disable_chunking {
             usize::MAX
         } else {
-            MANUAL_PART_SECONDS * crate::config::SAMPLE_RATE
+            MANUAL_PART_SAMPLES
         };
-        let manual_audio_buffer = Arc::new(Mutex::new(Vec::with_capacity(
-            manual_part_samples.min(manual_buffer_max_size),
-        )));
+        let manual_audio_buffer = Arc::new(Mutex::new(ManualBuffer {
+            samples: Vec::with_capacity(manual_part_samples.min(manual_buffer_max_size)),
+            ..ManualBuffer::default()
+        }));
+        let silence_stop_samples =
+            app_config.manual_mode_config.silence_stop_secs as usize * crate::config::SAMPLE_RATE;
 
         // Initialize session ID based on transcription mode
         let initial_session_id =
@@ -104,11 +183,11 @@ impl AudioProcessor {
             transcription_mode,
             manual_audio_buffer,
             manual_buffer_max_size,
-            manual_session_samples: Arc::new(AtomicUsize::new(0)),
             manual_part_samples,
+            silence_stop_samples,
+            quiet_frames: Arc::new(AtomicUsize::new(usize::MAX)),
             manual_session_tx,
             current_session_id: Arc::new(RwLock::new(initial_session_id)),
-            debug_config: app_config.debug_config.clone(),
             sample_rate: crate::config::SAMPLE_RATE,
             samples_received: Arc::new(AtomicUsize::new(0)),
         }
@@ -128,8 +207,9 @@ impl AudioProcessor {
         let transcription_mode = self.transcription_mode.clone();
         let manual_audio_buffer = self.manual_audio_buffer.clone();
         let manual_buffer_max_size = self.manual_buffer_max_size;
-        let manual_session_samples = self.manual_session_samples.clone();
         let manual_part_samples = self.manual_part_samples;
+        let silence_stop_samples = self.silence_stop_samples;
+        let quiet_frames = self.quiet_frames.clone();
         let transcription_stats = self.transcription_stats.clone();
         let session_id_ref = self.current_session_id.clone();
         let sample_rate = self.sample_rate;
@@ -243,43 +323,42 @@ impl AudioProcessor {
                                 .await;
                             }
                             TranscriptionMode::Manual => {
-                                let (buffer_overflow, part) = Self::process_manual_audio(
+                                let session_id = session_id_ref.read().clone();
+                                let (stop, part) = Self::process_manual_audio(
                                     &audio_buffer,
                                     &manual_audio_buffer,
+                                    &audio_processor,
+                                    &quiet_frames,
                                     &audio_visualization_data,
                                     buffer_size,
                                     manual_buffer_max_size,
-                                    &manual_session_samples,
                                     manual_part_samples,
+                                    silence_stop_samples,
+                                    &session_id,
                                     &recording,
                                     sample_rate,
                                     &mut visualization_buffer,
                                 );
 
-                                if let Some(samples) = part {
+                                if let Some((samples, speech)) = part {
                                     let duration = samples.len() as f64 / sample_rate as f64;
                                     let part = AudioSegment {
                                         samples,
                                         start_time: 0.0,
                                         end_time: duration,
                                         sample_rate,
-                                        session_id: session_id_ref.read().clone(),
+                                        session_id,
                                         is_manual: true,
                                         partial: true,
+                                        speech,
                                     };
                                     if let Err(e) = segment_tx.send(part).await {
                                         tracing::warn!("Failed to send manual audio part: {}", e);
                                     }
                                 }
 
-                                // If buffer overflow occurred, automatically trigger session stop
-                                // to transcribe the accumulated audio
-                                if buffer_overflow {
-                                    let _ = manual_session_tx.send(
-                                        crate::real_time_transcriber::ManualSessionCommand::StopSession {
-                                            responder: None,
-                                        }
-                                    ).await;
+                                if let Some(stop) = stop {
+                                    let _ = manual_session_tx.send(stop).await;
                                 }
                             }
                         }
@@ -453,20 +532,23 @@ impl AudioProcessor {
     }
 
     /// Process audio in manual mode (accumulate for batch processing).
-    /// Returns whether the session hit its length cap, and a full part to send.
+    /// Returns a command that stops the session, and a full part to send.
     #[allow(clippy::too_many_arguments)]
     fn process_manual_audio(
         audio_buffer: &[f32],
-        manual_audio_buffer: &Arc<Mutex<Vec<f32>>>,
+        manual_audio_buffer: &Mutex<ManualBuffer>,
+        vad: &Mutex<SileroVad>,
+        quiet_frames: &AtomicUsize,
         audio_visualization_data: &Arc<RwLock<AudioVisualizationData>>,
         buffer_size: usize,
         manual_buffer_max_size: usize,
-        manual_session_samples: &AtomicUsize,
         manual_part_samples: usize,
+        silence_stop_samples: usize,
+        session_id: &Option<String>,
         recording: &Arc<AtomicBool>,
         sample_rate: usize,
         visualization_buffer: &mut Vec<f32>,
-    ) -> (bool, Option<Vec<f32>>) {
+    ) -> (Option<ManualSessionCommand>, Option<ManualPart>) {
         // Update visualization data
         if let Some(mut audio_data) = audio_visualization_data.try_write() {
             visualization_buffer.clear();
@@ -480,21 +562,39 @@ impl AudioProcessor {
             audio_data.is_speaking = true;
         }
 
+        let frames = vad.lock().speech_frames(audio_buffer);
+
         // Accumulate audio in manual buffer with overflow protection
         // Use lock() instead of try_lock() to guarantee no audio samples are dropped
         let mut manual_buffer = manual_audio_buffer.lock();
-        let current_size = manual_session_samples.load(Ordering::Relaxed);
-        let new_size = current_size + audio_buffer.len();
+        match frames {
+            Ok(frames) => {
+                if manual_buffer.speech.is_some() {
+                    let classified = manual_buffer.speech_frames_done * VAD_FRAME;
+                    manual_buffer.add_frames(&frames, classified);
+                    manual_buffer.speech_frames_done += frames.len();
+                    let quiet = match frames.iter().rposition(|&speaking| speaking) {
+                        Some(last) => frames.len() - 1 - last,
+                        None => quiet_frames
+                            .load(Ordering::Relaxed)
+                            .saturating_add(frames.len()),
+                    };
+                    quiet_frames.store(quiet, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                if manual_buffer.speech.take().is_some() {
+                    tracing::warn!("Live VAD failed, so speech is unknown this session: {}", e);
+                }
+                quiet_frames.store(usize::MAX, Ordering::Relaxed);
+            }
+        }
 
-        // Check if adding this audio would exceed the session limit
-        let overflow = if new_size > manual_buffer_max_size {
-            let current_duration = current_size as f64 / sample_rate as f64;
-            let max_duration = manual_buffer_max_size as f64 / sample_rate as f64;
-
+        let current_size = manual_buffer.samples.len();
+        let overflow = if current_size + audio_buffer.len() > manual_buffer_max_size {
             tracing::warn!(
-                "Manual session full ({:.1}s / {:.1}s). Recording stopped.",
-                current_duration,
-                max_duration
+                "Manual buffer full ({:.1}s). Recording stopped.",
+                manual_buffer_max_size as f64 / sample_rate as f64
             );
 
             // Stop recording to prevent buffer overflow
@@ -502,18 +602,45 @@ impl AudioProcessor {
 
             // Add as much as we can without exceeding the limit
             let space_remaining = manual_buffer_max_size.saturating_sub(current_size);
-            manual_buffer.extend_from_slice(&audio_buffer[..space_remaining]);
-            manual_session_samples.fetch_add(space_remaining, Ordering::Relaxed);
+            manual_buffer
+                .samples
+                .extend_from_slice(&audio_buffer[..space_remaining]);
             true
         } else {
-            manual_buffer.extend_from_slice(audio_buffer);
-            manual_session_samples.fetch_add(audio_buffer.len(), Ordering::Relaxed);
+            manual_buffer.samples.extend_from_slice(audio_buffer);
             false
         };
 
-        let part = (!overflow && manual_buffer.len() >= manual_part_samples)
-            .then(|| std::mem::take(&mut *manual_buffer));
-        (overflow, part)
+        let session_samples = manual_buffer.start + manual_buffer.samples.len();
+        let silent = manual_buffer.speech.is_some()
+            && silence_stop_samples > 0
+            && session_samples.saturating_sub(manual_buffer.last_talk) >= silence_stop_samples;
+        let stop = if overflow {
+            Some(ManualSessionCommand::StopSession { responder: None })
+        } else if silent && !manual_buffer.silence_stop_sent {
+            manual_buffer.silence_stop_sent = true;
+            session_id
+                .clone()
+                .map(|session_id| ManualSessionCommand::StopSilentSession { session_id })
+        } else {
+            None
+        };
+
+        let part = (!overflow && manual_buffer.samples.len() >= manual_part_samples)
+            .then(|| manual_buffer.take());
+        (stop, part)
+    }
+
+    /// Waits until the speaker is quiet, at most `max`, so Stop does not cut
+    /// off the last word. Returns whether the speaker was talking at the call.
+    pub async fn wait_until_quiet(&self, max: Duration) -> bool {
+        let quiet = || self.quiet_frames.load(Ordering::Relaxed) >= QUIET_FRAMES;
+        let talking = !quiet();
+        let deadline = tokio::time::Instant::now() + max;
+        while !quiet() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        talking
     }
 
     /// Process accumulated manual audio when session ends
@@ -527,11 +654,7 @@ impl AudioProcessor {
         sample_rate: usize,
         expected_session_id: Option<String>,
     ) -> Result<(), anyhow::Error> {
-        let accumulated_audio = {
-            let mut manual_buffer = self.manual_audio_buffer.lock();
-            // Use mem::take instead of clone to avoid copying the entire buffer
-            std::mem::take(&mut *manual_buffer)
-        };
+        let (accumulated_audio, speech) = self.manual_audio_buffer.lock().take();
 
         let duration_secs = accumulated_audio.len() as f64 / sample_rate as f64;
         tracing::info!(
@@ -539,12 +662,6 @@ impl AudioProcessor {
             accumulated_audio.len(),
             duration_secs
         );
-
-        // Save audio to WAV file for debugging. It holds only the audio after the
-        // last part sent while recording.
-        if !accumulated_audio.is_empty() {
-            self.save_audio_to_wav(&accumulated_audio, sample_rate as u32);
-        }
 
         // Create a single audio segment for transcription with ALL audio
         // No VAD filtering - guarantees every sample is transcribed
@@ -556,6 +673,7 @@ impl AudioProcessor {
             session_id: expected_session_id,
             is_manual: true, // Manual mode segment
             partial: false,
+            speech,
         };
 
         // Send to transcription processor
@@ -586,9 +704,7 @@ impl AudioProcessor {
 
     /// Clear the manual audio buffer
     pub fn clear_manual_buffer(&self) {
-        // Use mem::take() to reuse buffer capacity (avoids reallocation)
-        let mut buffer = self.manual_audio_buffer.lock();
-        let _ = std::mem::take(&mut *buffer);
+        *self.manual_audio_buffer.lock() = ManualBuffer::default();
     }
 
     /// Atomically start a new manual session by clearing buffer and setting session ID
@@ -598,9 +714,9 @@ impl AudioProcessor {
         let mut buffer = self.manual_audio_buffer.lock();
         let mut session_id_lock = self.current_session_id.write();
 
-        // Use mem::take() to reuse buffer capacity (avoids reallocation)
-        let _ = std::mem::take(&mut *buffer);
-        self.manual_session_samples.store(0, Ordering::Relaxed);
+        *buffer = ManualBuffer::new_session();
+        self.audio_processor.lock().reset();
+        self.quiet_frames.store(0, Ordering::Relaxed);
         *session_id_lock = Some(session_id);
     }
 
@@ -635,57 +751,5 @@ impl AudioProcessor {
     /// Gets the count of audio samples received from the channel
     pub fn get_samples_received_count(&self) -> Arc<AtomicUsize> {
         self.samples_received.clone()
-    }
-
-    /// Save audio to WAV file in the configured directory (only if debug flag is enabled)
-    pub fn save_audio_to_wav(&self, audio_samples: &[f32], sample_rate: u32) {
-        // Only save if debug option is enabled
-        if !self.debug_config.save_manual_audio_debug {
-            return;
-        }
-
-        let recording_dir = &self.debug_config.recording_dir;
-
-        // Create directory if it doesn't exist
-        if let Err(e) = fs::create_dir_all(recording_dir) {
-            tracing::warn!(
-                "Failed to create recording directory '{}': {}",
-                recording_dir,
-                e
-            );
-            return;
-        }
-
-        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-        let filename = format!("recording_{}.wav", timestamp);
-        let path = Path::new(recording_dir).join(&filename);
-
-        // Create WAV writer
-        match hound::WavWriter::create(
-            &path,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        ) {
-            Ok(mut writer) => {
-                // Convert f32 samples to i16
-                for &sample in audio_samples {
-                    let sample_i16 = (sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                    if let Err(e) = writer.write_sample(sample_i16) {
-                        tracing::warn!("Error writing WAV sample: {}", e);
-                        return;
-                    }
-                }
-
-                match writer.finalize() {
-                    Ok(_) => tracing::info!("Audio saved to: {}", path.display()),
-                    Err(e) => tracing::warn!("Error finalizing WAV file: {}", e),
-                }
-            }
-            Err(e) => tracing::warn!("Failed to create WAV file: {}", e),
-        }
     }
 }

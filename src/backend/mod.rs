@@ -173,6 +173,9 @@ pub struct BackendCapabilities {
     /// Maximum audio duration this backend can handle in seconds
     pub max_audio_duration: Option<f32>,
 
+    /// Seconds of audio that a manual-mode chunk aims for with this model
+    pub chunk_duration: f32,
+
     /// Supported languages (None = all languages)
     pub supported_languages: Option<Vec<String>>,
 

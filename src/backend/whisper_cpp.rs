@@ -75,6 +75,7 @@ impl WhisperCppBackend {
         BackendCapabilities {
             name: "whisper.cpp",
             max_audio_duration: None, // No hard limit - processes audio of any length
+            chunk_duration: 29.0,     // Whisper's 30 s window
             supported_languages: None, // Supports all Whisper languages
             supports_streaming: false, // Standard whisper.cpp doesn't stream
             gpu_available: self.config.gpu_enabled,
@@ -228,6 +229,7 @@ mod tests {
         let caps = BackendCapabilities {
             name: "whisper.cpp",
             max_audio_duration: None, // No hard limit
+            chunk_duration: 29.0,
             supported_languages: None,
             supports_streaming: false,
             gpu_available: config.gpu_enabled,

@@ -73,9 +73,11 @@ impl CT2Backend {
     pub fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             name: "CTranslate2",
-            max_audio_duration: Some(60.0), // CT2 handles up to 60s segments well
-            supported_languages: None,      // Supports all Whisper languages
-            supports_streaming: false,      // CT2 doesn't support streaming
+            // ct2rs cuts longer audio into fixed 30 s windows, which can split a word.
+            max_audio_duration: Some(29.0),
+            chunk_duration: 29.0,
+            supported_languages: None, // Supports all Whisper languages
+            supports_streaming: false, // CT2 doesn't support streaming
             gpu_available: self.config.gpu_enabled,
         }
     }

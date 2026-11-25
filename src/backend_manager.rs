@@ -197,9 +197,10 @@ impl BackendManager {
             Ok(new_backend) => {
                 let capabilities = new_backend.capabilities();
                 tracing::info!(
-                    "Backend loaded: name={}, max_audio_duration={:?}, streaming={}",
+                    "Backend loaded: name={}, max_audio_duration={:?}, chunk_duration={}, streaming={}",
                     capabilities.name,
                     capabilities.max_audio_duration,
+                    capabilities.chunk_duration,
                     capabilities.supports_streaming
                 );
                 *backend.lock() = Some(Arc::new(new_backend));

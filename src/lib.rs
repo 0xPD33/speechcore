@@ -59,9 +59,12 @@ pub use engine::{SpeechEngine, Transcript};
 pub use feedback::{FeedbackEvent, FeedbackSink};
 #[cfg(feature = "runtime")]
 pub use real_time_transcriber::{
-    ManualSessionCommand, ManualSessionStatus, RealTimeTranscriber, TranscriptionMessage,
-    TranscriptionMode,
+    ChunkRecord, ManualSessionCommand, ManualSessionStatus, RealTimeTranscriber, SessionRecord,
+    TranscriptionMessage, TranscriptionMode,
 };
+
+/// The version of this crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "vad-silero")]
 pub use silero_audio_processor::{AudioSegment, SampleRate, SileroVad, VadConfig, VadState};
 pub use state::{AudioVisualizationData, BackendStatus, BackendStatusState, ProcessingState};

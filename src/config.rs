@@ -78,16 +78,31 @@ impl Default for RealtimeModeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ManualModeConfig {
-    /// Maximum recording duration in seconds (default: 600)
-    /// Buffer size is calculated as: max_recording_duration_secs * sample_rate
+    /// Longest audio in seconds that waits for Stop (default: 600). Only
+    /// `disable_chunking` keeps audio until Stop, so only then it limits a session.
     pub max_recording_duration_secs: u32,
+
+    /// Seconds without speech after which a chunked session stops by itself
+    /// (default: 300). 0 turns the stop off. Silent chunks are not transcribed.
+    pub silence_stop_secs: u32,
 
     /// Whether to clear previous transcript when starting new session
     pub clear_on_new_session: bool,
 
-    /// Duration of each chunk in seconds (default: 29.0)
-    /// Note: 29s avoids edge case where duration == chunk_size hits token limits
-    pub chunk_duration_seconds: f32,
+    /// Keep each session's audio and chunk details, and send them with the final
+    /// transcript as a `SessionRecord` (default: false).
+    pub record_sessions: bool,
+
+    /// Send the session text while it records, as non-final messages that
+    /// change at each update (default: false). It costs model time while the
+    /// user speaks, so it suits a fast model on a GPU. Chunks then aim for 20 s,
+    /// and a pass longer than 2 s ends the previews of the session.
+    pub live_preview: bool,
+
+    /// Seconds of audio that each chunk aims for. `None` uses the value of the
+    /// loaded model: 29 s for Whisper's 30 s window, 60 s for Parakeet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_duration_seconds: Option<f32>,
 
     /// EXPERIMENTAL: Disable chunking for manual mode transcription (default: false)
     /// When enabled, processes entire recording as single segment (no chunk limit)
@@ -100,33 +115,22 @@ impl Default for ManualModeConfig {
     fn default() -> Self {
         Self {
             max_recording_duration_secs: 600,
+            silence_stop_secs: 300,
             clear_on_new_session: true,
-            chunk_duration_seconds: 29.0, // 29s avoids edge case at exactly 30s boundary
+            record_sessions: false,
+            live_preview: false,
+            chunk_duration_seconds: None, // The loaded model decides
             disable_chunking: false,      // Chunking enabled by default
         }
     }
 }
 
 /// Configuration for debugging and development
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DebugConfig {
     /// Whether to log statistics
     pub log_stats_enabled: bool,
-    /// Whether to save manual mode audio to WAV files for debugging
-    pub save_manual_audio_debug: bool,
-    /// Directory to save debug recordings (default: "recordings")
-    pub recording_dir: String,
-}
-
-impl Default for DebugConfig {
-    fn default() -> Self {
-        Self {
-            log_stats_enabled: false,
-            save_manual_audio_debug: false,
-            recording_dir: "recordings".to_string(),
-        }
-    }
 }
 
 /// Configuration for transcription post-processing
@@ -184,24 +188,29 @@ pub enum VadSensitivity {
     Medium,
     /// More sensitive - catches quiet speech, may trigger on background noise
     High,
+    /// Most sensitive - for very quiet or distant speech in a quiet room
+    VeryHigh,
 }
 
 impl VadSensitivity {
-    /// Get the speech detection threshold for this sensitivity level
+    /// Get the speech detection threshold for this sensitivity level.
+    /// Low is the upstream Silero default.
     pub fn threshold(&self) -> f32 {
         match self {
-            VadSensitivity::Low => 0.15,
-            VadSensitivity::Medium => 0.10,
-            VadSensitivity::High => 0.05,
+            VadSensitivity::Low => 0.5,
+            VadSensitivity::Medium => 0.4,
+            VadSensitivity::High => 0.3,
+            VadSensitivity::VeryHigh => 0.2,
         }
     }
 
     /// Get the speech end threshold (hysteresis) for this sensitivity level
     pub fn speech_end_threshold(&self) -> f32 {
         match self {
-            VadSensitivity::Low => 0.12,
-            VadSensitivity::Medium => 0.08,
-            VadSensitivity::High => 0.03,
+            VadSensitivity::Low => 0.35,
+            VadSensitivity::Medium => 0.25,
+            VadSensitivity::High => 0.15,
+            VadSensitivity::VeryHigh => 0.1,
         }
     }
 }
@@ -378,7 +387,7 @@ pub struct VadConfigSerde {
 impl Default for VadConfigSerde {
     fn default() -> Self {
         Self {
-            sensitivity: VadSensitivity::default(), // Medium sensitivity (threshold: 0.10, speech_end: 0.08)
+            sensitivity: VadSensitivity::default(), // Medium sensitivity (threshold: 0.4, speech_end: 0.25)
             hangbefore_frames: 5,                   // 50ms - capture more lead-in audio
             hangover_frames: 30,                    // 300ms - keep more trailing audio
             silence_tolerance_frames: 8,            // 80ms - tolerate more pauses

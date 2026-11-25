@@ -6,6 +6,9 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
+/// Samples of the previous frame that Silero v5 reads before each frame, at 16 kHz.
+const CONTEXT_SAMPLES: usize = 64;
+
 /// Voice Activity Detection states
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VadState {
@@ -31,6 +34,9 @@ pub struct AudioSegment {
     /// Manual only: sent while recording, so more audio of the session follows.
     /// The segment without this flag ends the session.
     pub partial: bool,
+    /// Manual only: where the live VAD heard speech, as sample ranges in
+    /// `samples`. `None` when the VAD did not run.
+    pub speech: Option<Vec<std::ops::Range<usize>>>,
 }
 
 /// Configuration for Voice Activity Detection
@@ -131,6 +137,8 @@ pub struct SileroVad {
     speech_start_time: Option<f64>,
     smoothed_prob: f32,
     sample_buffer: Vec<f32>,
+    /// The last `CONTEXT_SAMPLES` of the previous frame.
+    context: [f32; CONTEXT_SAMPLES],
     frame_buffer: Array2<f32>,
     sample_rate_f64: f64,
     _segment_buffer: Vec<f32>,
@@ -156,7 +164,7 @@ impl SileroVad {
         let state = ArrayD::<f32>::zeros([2, 1, 128].as_slice());
         let sample_rate_arr = Array::from_shape_vec([1], vec![i64::from(sample_rate)]).unwrap();
 
-        let frame_buffer = Array2::<f32>::zeros((1, frame_size));
+        let frame_buffer = Array2::<f32>::zeros((1, CONTEXT_SAMPLES + frame_size));
 
         // Precompute derived values
         let sample_rate_f64 = config.sample_rate as f64;
@@ -187,6 +195,7 @@ impl SileroVad {
             speech_start_time: None,
             smoothed_prob: 0.0,
             sample_buffer,
+            context: [0.0; CONTEXT_SAMPLES],
             frame_buffer,
             sample_rate_f64,
             _segment_buffer: segment_buffer,
@@ -210,6 +219,7 @@ impl SileroVad {
         self.speech_start_time = None;
         self.smoothed_prob = 0.0;
         self.sample_buffer.clear();
+        self.context = [0.0; CONTEXT_SAMPLES];
         self.frame_counter = 0;
         self.samples_since_trim = 0;
         tracing::info!("SileroVad state has been reset");
@@ -217,15 +227,23 @@ impl SileroVad {
 
     /// Calculate speech probability for an audio frame
     fn calc_speech_prob(&mut self, audio_frame: &[f32]) -> Result<f32, ort::Error> {
-        // Silero model expects frames of exactly 512 samples (and internal slicing to 480)
-        let frame_len = audio_frame.len().min(512);
-
-        for (i, sample) in audio_frame.iter().take(frame_len).enumerate() {
+        // Silero v5 reads each 512-sample frame after the last 64 samples of the
+        // frame before, as the upstream wrapper feeds it. Without them the
+        // probabilities come out too low.
+        let frame_len = audio_frame.len().min(self.config.frame_size);
+        let input_len = CONTEXT_SAMPLES + frame_len;
+        for (i, sample) in self
+            .context
+            .iter()
+            .chain(&audio_frame[..frame_len])
+            .enumerate()
+        {
             self.frame_buffer[[0, i]] = *sample;
         }
-
-        // Slice to the correct length
-        let frame = self.frame_buffer.slice(s![.., ..frame_len]);
+        for i in 0..CONTEXT_SAMPLES {
+            self.context[i] = self.frame_buffer[[0, input_len - CONTEXT_SAMPLES + i]];
+        }
+        let frame = self.frame_buffer.slice(s![.., ..input_len]);
 
         // Convert ndarrays to ort tensors
         let frame_tensor = Tensor::from_array(frame.to_owned())?;
@@ -248,8 +266,8 @@ impl SileroVad {
         Ok(output_tensor.1[0])
     }
 
-    /// Process a frame of audio samples and update VAD state
-    pub fn process_frame(&mut self, frame: &[f32], hop_len: usize) -> Result<VadState, ort::Error> {
+    /// Runs one frame through the model and the state machine.
+    fn classify(&mut self, frame: &[f32]) -> Result<(), ort::Error> {
         let raw_prob = self.calc_speech_prob(frame)?;
 
         // Apply exponential moving average smoothing (production standard)
@@ -259,6 +277,30 @@ impl SileroVad {
         // Asymmetric smoothing: use raw probability for fast onset detection,
         // smoothed probability for noise-robust continuation
         self.update_vad_state(raw_prob, self.smoothed_prob);
+        Ok(())
+    }
+
+    /// Runs the VAD over a live stream without keeping its audio. Returns for
+    /// each 512-sample frame whether it holds speech. Leftover samples wait for
+    /// the next call, so frame `n` always covers samples `512 n..512 (n + 1)`.
+    pub fn speech_frames(&mut self, samples: &[f32]) -> Result<Vec<bool>, ort::Error> {
+        let frame_size = self.config.frame_size;
+        self.buffer.extend(samples);
+        let mut frames = Vec::with_capacity(self.buffer.len() / frame_size);
+        let mut frame = Vec::with_capacity(frame_size);
+        while self.buffer.len() >= frame_size {
+            frame.clear();
+            frame.extend(self.buffer.drain(..frame_size));
+            self.classify(&frame)?;
+            self.current_time += frame_size as f64 / self.sample_rate_f64;
+            frames.push(self.is_speaking());
+        }
+        Ok(frames)
+    }
+
+    /// Process a frame of audio samples and update VAD state
+    pub fn process_frame(&mut self, frame: &[f32], hop_len: usize) -> Result<VadState, ort::Error> {
+        self.classify(frame)?;
 
         let effective_hop = if self.sample_buffer.is_empty() {
             frame.len()
@@ -333,6 +375,7 @@ impl SileroVad {
                     session_id: None, // Will be set by AudioProcessor
                     is_manual: false, // VAD-generated segments are always realtime
                     partial: false,
+                    speech: None,
                 };
 
                 if !segment.samples.is_empty() {
@@ -463,6 +506,7 @@ impl SileroVad {
                 session_id: None, // Will be set by AudioProcessor
                 is_manual: false, // VAD-generated segments are always realtime
                 partial: false,
+                speech: None,
             };
 
             if !segment.samples.is_empty() {
@@ -546,26 +590,7 @@ impl SileroVad {
             self.buffer.drain(0..drain);
         }
 
-        // Process partial frames if they are at least 1/8 of a frame (64 samples = 4ms)
-        // This ensures we capture trailing audio without excessive CPU overhead
-        let partial_threshold = frame_size / 8;
-
-        if !self.buffer.is_empty() && self.buffer.len() >= partial_threshold {
-            frame.clear();
-            frame.resize(frame_size, 0.0); // Fill with zeros to complete the frame
-
-            // Copy the remaining samples into the frame
-            let remaining = self.buffer.len();
-            {
-                let contiguous = self.buffer.make_contiguous();
-                frame[0..remaining].copy_from_slice(&contiguous[0..remaining]);
-            }
-
-            // Process this partial frame using the actual remaining samples as hop
-            self.process_frame(&frame, remaining)?;
-
-            self.buffer.clear();
-        }
+        // Leftover samples wait for the next call: Silero needs contiguous frames.
 
         // Only check for proactive trimming when we've added enough
         // new samples to potentially require it
@@ -644,6 +669,7 @@ impl SileroVad {
                 session_id: None, // Will be set by AudioProcessor
                 is_manual: false, // VAD-generated segments are always realtime
                 partial: false,
+                speech: None,
             })
         } else {
             None

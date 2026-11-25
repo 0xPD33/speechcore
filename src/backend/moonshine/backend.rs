@@ -50,6 +50,7 @@ impl MoonshineBackend {
         BackendCapabilities {
             name: "Moonshine",
             max_audio_duration: None,
+            chunk_duration: 29.0,
             supported_languages: None,
             // No incremental stream_* implementation; only Nemotron streams today.
             supports_streaming: false,

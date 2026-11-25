@@ -1,5 +1,6 @@
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashSet;
+use std::ops::Range;
 
 /// Manual sessions between Stop and their transcript, and the ones the user cancelled.
 #[derive(Debug, Default)]
@@ -41,14 +42,9 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::backend::TranscriptionBackend;
 use crate::config::SpeechConfig;
-#[cfg(any(
-    feature = "backend-ctranslate2",
-    feature = "backend-whisper-cpp",
-    feature = "backend-moonshine",
-    feature = "backend-parakeet"
-))]
 use crate::post_processor;
-use crate::silero_audio_processor::{AudioSegment, SileroVad, VadConfig, VadState};
+use crate::real_time_transcriber::{ChunkRecord, SessionRecord};
+use crate::silero_audio_processor::AudioSegment;
 use crate::state::{AudioVisualizationData, BackendStatus, BackendStatusState, ProcessingState};
 use crate::transcription_stats::TranscriptionStats;
 
@@ -65,114 +61,78 @@ fn extract_prompt_context(text: &str, max_words: usize) -> String {
     }
 }
 
-/// Find natural pause points in audio using VAD.
-/// Returns sample indices where pauses occur (good places to split chunks).
-fn find_pause_points(samples: &[f32], sample_rate: usize) -> Vec<usize> {
-    let model_path = match crate::download::model_cache_dir() {
-        Ok(models_dir) => models_dir.join("silero_vad.onnx"),
-        Err(e) => {
-            tracing::info!(
-                "Could not resolve model cache directory ({e}), falling back to time-based chunking"
-            );
-            return Vec::new();
-        }
-    };
+/// Shortest audio that remains after a chunk is cut.
+const MIN_CHUNK_SECONDS: f32 = 2.0;
+/// Shortest time between two previews, and the most audio one preview reads.
+const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const PREVIEW_MAX_SECONDS: f32 = 25.0;
+/// A pass longer than this ends the previews of the session.
+const PREVIEW_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(2);
+/// With live text, chunks aim for this length, so each preview pass stays short.
+const LIVE_CHUNK_SECONDS: f32 = 20.0;
+/// Shortest pause that a chunk may be cut at.
+const MIN_PAUSE_SECONDS: f32 = 0.3;
+/// Silence added after the last chunk of a session: models such as Parakeet
+/// drop a word that ends right at the end of the audio.
+const TAIL_PAD_SECONDS: f32 = 0.5;
+/// Audio kept after the last speech of a session; the silence after it is dropped.
+const TAIL_KEEP_SECONDS: f32 = 1.0;
 
-    if !model_path.exists() {
-        tracing::info!(
-            "VAD model not found at {:?}, falling back to time-based chunking",
-            model_path
-        );
-        return Vec::new();
+/// The middles of the pauses in `0..len`, from speech ranges sorted by start:
+/// the places to cut a chunk.
+fn pause_points(speech: &[Range<usize>], len: usize, min_pause: usize) -> Vec<usize> {
+    let mut points = Vec::new();
+    let mut silence_start = 0;
+    for range in speech.iter().take_while(|range| range.start < len) {
+        let pause = range.start.saturating_sub(silence_start);
+        if pause >= min_pause {
+            points.push(silence_start + pause / 2);
+        }
+        silence_start = range.end;
     }
-
-    // Create VAD with config tuned for finding pauses
-    let config = VadConfig {
-        threshold: 0.3, // Slightly higher threshold for clearer boundaries
-        speech_end_threshold: 0.2,
-        frame_size: 512,
-        sample_rate,
-        hangbefore_frames: 3,
-        hangover_frames: 15, // Shorter hangover to detect pauses faster
-        hop_samples: 160,
-        max_buffer_duration: samples.len() + 1024,
-        max_segment_count: 1000,
-        silence_tolerance_frames: 3,
-        speech_prob_smoothing: 0.3,
-    };
-
-    let mut vad = match SileroVad::new(config, &model_path) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::info!(
-                "Failed to initialize VAD: {:?}, falling back to time-based chunking",
-                e
-            );
-            return Vec::new();
-        }
-    };
-
-    // Process audio through VAD to track state transitions
-    // Only consider pauses that last at least this long (filters out brief hesitations)
-    let min_pause_duration_ms = 300;
-    let min_pause_samples = (sample_rate * min_pause_duration_ms) / 1000;
-
-    let mut pause_points = Vec::new();
-    let frame_size = 512;
-    let hop_samples = 160;
-    let mut current_sample = 0;
-    let mut was_speaking = false;
-    let mut pause_start: Option<usize> = None;
-
-    // Process in frames
-    let mut frame = vec![0.0f32; frame_size];
-    let mut buffer_pos = 0;
-
-    for &sample in samples {
-        frame[buffer_pos] = sample;
-        buffer_pos += 1;
-
-        if buffer_pos >= frame_size {
-            if let Ok(state) = vad.process_frame(&frame, hop_samples) {
-                let is_speaking = matches!(state, VadState::Speech | VadState::PossibleSpeech);
-
-                // Detect transition from speech to silence (potential pause start)
-                if was_speaking && !is_speaking {
-                    pause_start = Some(current_sample);
-                }
-
-                // Detect transition from silence to speech (pause ended)
-                // Only record if pause was long enough
-                if !was_speaking && is_speaking {
-                    if let Some(start) = pause_start {
-                        let pause_duration = current_sample.saturating_sub(start);
-                        if pause_duration >= min_pause_samples {
-                            // Use the midpoint of the pause as the split point
-                            pause_points.push(start + pause_duration / 2);
-                        }
-                    }
-                    pause_start = None;
-                }
-
-                was_speaking = is_speaking;
-            }
-
-            // Slide the frame
-            frame.copy_within(hop_samples.., 0);
-            buffer_pos = frame_size - hop_samples;
-            current_sample += hop_samples;
-        }
+    let pause = len.saturating_sub(silence_start);
+    if pause >= min_pause {
+        points.push(silence_start + pause / 2);
     }
+    points
+}
 
-    // Handle trailing pause (audio ends in silence)
-    if let Some(start) = pause_start {
-        let pause_duration = current_sample.saturating_sub(start);
-        if pause_duration >= min_pause_samples {
-            pause_points.push(start + pause_duration / 2);
-        }
-    }
+/// Whether two words are the same apart from case and punctuation.
+fn same_word(a: &str, b: &str) -> bool {
+    let letters = |w: &str| {
+        w.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    letters(a) == letters(b)
+}
 
-    pause_points
+/// Speech samples of `speech` inside `range`.
+fn speech_in(speech: &[Range<usize>], range: &Range<usize>) -> usize {
+    speech
+        .iter()
+        .map(|r| {
+            r.end
+                .min(range.end)
+                .saturating_sub(r.start.max(range.start))
+        })
+        .sum()
+}
+
+/// Removes the ranges before `split` and shifts the rest to start at 0.
+/// Returns the speech samples that were before `split`.
+fn split_speech(speech: &mut Vec<Range<usize>>, split: usize) -> usize {
+    let before = speech
+        .iter()
+        .map(|range| range.end.min(split).saturating_sub(range.start))
+        .sum();
+    speech.retain_mut(|range| {
+        range.start = range.start.saturating_sub(split);
+        range.end = range.end.saturating_sub(split);
+        range.end > 0
+    });
+    before
 }
 
 /// Handles the processing of audio segments for transcription
@@ -230,7 +190,7 @@ impl TranscriptionProcessor {
         audio_visualization_data: &Arc<RwLock<AudioVisualizationData>>,
         backend_status: &RwLock<BackendStatus>,
         initial_prompt: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<ChunkText> {
         let log_stats_enabled = app_config.debug_config.log_stats_enabled;
 
         // Set processing state to transcribing
@@ -303,74 +263,17 @@ impl TranscriptionProcessor {
             feature = "backend-parakeet"
         ))]
         {
-            #[cfg(feature = "backend-whisper-cpp")]
-            let whisper_cpp_options = {
-                let mut options = app_config.whisper_cpp_options.clone();
-                if let Some(prompt) = initial_prompt.filter(|prompt| !prompt.is_empty()) {
-                    // Keep the configured vocabulary ahead of the chunk context.
-                    options.initial_prompt = Some(
-                        match options.initial_prompt.as_deref().filter(|v| !v.is_empty()) {
-                            Some(vocabulary) => format!("{vocabulary} {prompt}"),
-                            None => prompt.to_string(),
-                        },
-                    );
-                }
-                options
-            };
             let inference_start = Instant::now();
             let segment_duration = (segment.end_time - segment.start_time) as f32;
 
-            let result = match &**backend_ref {
-                #[cfg(feature = "backend-ctranslate2")]
-                crate::backend::TranscriptionBackend::CTranslate2(ct2_backend) => ct2_backend
-                    .transcribe(
-                        &segment.samples,
-                        language,
-                        &app_config.common_transcription_options,
-                        &app_config.ctranslate2_options,
-                        segment.sample_rate,
-                    ),
-                #[cfg(feature = "backend-whisper-cpp")]
-                crate::backend::TranscriptionBackend::WhisperCpp(whisper_cpp_backend) => {
-                    whisper_cpp_backend.transcribe(
-                        &segment.samples,
-                        language,
-                        &app_config.common_transcription_options,
-                        &whisper_cpp_options,
-                        segment.sample_rate,
-                    )
-                }
-                #[cfg(feature = "backend-moonshine")]
-                crate::backend::TranscriptionBackend::Moonshine(moonshine_backend) => {
-                    moonshine_backend.transcribe(
-                        &segment.samples,
-                        language,
-                        &app_config.common_transcription_options,
-                        &app_config.moonshine_options,
-                        segment.sample_rate,
-                    )
-                }
-                #[cfg(feature = "backend-parakeet")]
-                crate::backend::TranscriptionBackend::Parakeet(parakeet_backend) => {
-                    parakeet_backend.transcribe(
-                        &segment.samples,
-                        language,
-                        &app_config.common_transcription_options,
-                        &app_config.parakeet_options,
-                        segment.sample_rate,
-                    )
-                }
-                #[cfg(feature = "backend-nemotron")]
-                crate::backend::TranscriptionBackend::Nemotron(nemotron_backend) => {
-                    nemotron_backend.transcribe(
-                        &segment.samples,
-                        language,
-                        &app_config.common_transcription_options,
-                        &app_config.nemotron_options,
-                        segment.sample_rate,
-                    )
-                }
-            };
+            let result = run_backend(
+                backend_ref,
+                &segment.samples,
+                segment.sample_rate,
+                language,
+                app_config,
+                initial_prompt,
+            );
 
             match result {
                 Ok(transcription) => {
@@ -391,6 +294,7 @@ impl TranscriptionProcessor {
                         tracing::info!("Transcription (raw): '{}'", transcription);
                     }
 
+                    let raw = transcription.clone();
                     let processed_transcription = post_processor::post_process_text(
                         transcription,
                         &app_config.post_process_config,
@@ -405,7 +309,11 @@ impl TranscriptionProcessor {
                         audio_data.set_processing_state(ProcessingState::Idle);
                     }
 
-                    Some(processed_transcription)
+                    Some(ChunkText {
+                        raw,
+                        text: processed_transcription,
+                        inference_secs,
+                    })
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -439,6 +347,7 @@ impl TranscriptionProcessor {
         manual_assembly: Arc<Mutex<Option<ManualAssembly>>>,
         transcript_tx: broadcast::Sender<crate::real_time_transcriber::TranscriptionMessage>,
         log_stats_enabled: bool,
+        backlog: bool,
     ) {
         let segment_info = format!(
             "Segment {:.2}s-{:.2}s",
@@ -448,9 +357,21 @@ impl TranscriptionProcessor {
         let session_id = segment.session_id.clone();
         let partial = segment.partial;
         let ends_manual_session = segment.is_manual && !segment.partial;
+        let preview_tx = transcript_tx.clone();
+        let preview_session = session_id.clone();
 
         let processing_result = tokio::task::spawn_blocking(move || {
             if segment.is_manual {
+                // Skipped while parts wait, so the preview never delays them.
+                let preview = (!backlog).then_some(|(text, tentative): (String, String)| {
+                    let _ = preview_tx.send(crate::real_time_transcriber::TranscriptionMessage {
+                        text,
+                        session_id: preview_session.clone(),
+                        is_final: false,
+                        tentative,
+                        record: None,
+                    });
+                });
                 Self::process_manual_part(
                     &manual_assembly,
                     segment,
@@ -460,6 +381,7 @@ impl TranscriptionProcessor {
                     &stats,
                     &audio_visualization_data,
                     &backend_status,
+                    preview,
                 )
             } else {
                 Self::transcribe_segment(
@@ -472,6 +394,7 @@ impl TranscriptionProcessor {
                     &backend_status,
                     None,
                 )
+                .map(|chunk| (chunk.text, None))
             }
         })
         .await;
@@ -483,7 +406,7 @@ impl TranscriptionProcessor {
                 .is_some_and(|id| session_ledger.lock().finish(id));
 
         match processing_result {
-            Ok(Some(text)) if !text.is_empty() => {
+            Ok(Some((text, record))) if !text.is_empty() => {
                 if cancelled {
                     tracing::info!("Dropping transcript of cancelled session {:?}", session_id);
                 } else if let Err(e) =
@@ -491,6 +414,8 @@ impl TranscriptionProcessor {
                         text,
                         session_id,
                         is_final: true,
+                        tentative: String::new(),
+                        record: record.map(Arc::new),
                     })
                 {
                     tracing::warn!("Failed to send transcription: {}", e);
@@ -572,6 +497,8 @@ impl TranscriptionProcessor {
                                     text,
                                     session_id: session_id.clone(),
                                     is_final: false,
+                                    tentative: String::new(),
+                                    record: None,
                                 });
                             }
                         }
@@ -590,6 +517,8 @@ impl TranscriptionProcessor {
                                     text,
                                     session_id: session_id.clone(),
                                     is_final: false,
+                                    tentative: String::new(),
+                                    record: None,
                                 });
                             }
                         }
@@ -680,6 +609,7 @@ impl TranscriptionProcessor {
                     manual_assembly.clone(),
                     transcript_tx.clone(),
                     log_stats_enabled,
+                    !segment_rx.is_empty(),
                 )
                 .await;
             }
@@ -702,7 +632,8 @@ impl TranscriptionProcessor {
         stats: &Arc<Mutex<TranscriptionStats>>,
         audio_visualization_data: &Arc<RwLock<AudioVisualizationData>>,
         backend_status: &RwLock<BackendStatus>,
-    ) -> Option<String> {
+        preview: Option<impl Fn((String, String))>,
+    ) -> Option<(String, Option<SessionRecord>)> {
         let mut guard = assembly.lock();
         // Sessions arrive in order, so another session's assembly belongs to a
         // session that never finished (it was cancelled).
@@ -713,11 +644,30 @@ impl TranscriptionProcessor {
             *guard = Some(ManualAssembly {
                 session_id: segment.session_id.clone(),
                 carry: Vec::new(),
+                carry_speech: Some(Vec::new()),
                 texts: Vec::new(),
+                preview: Preview::default(),
+                drained: 0,
+                recording: app_config
+                    .manual_mode_config
+                    .record_sessions
+                    .then(Recording::default),
             });
         }
         let state = guard.as_mut()?;
+        let offset = state.carry.len();
         state.carry.extend_from_slice(&segment.samples);
+        if let Some(recording) = &mut state.recording {
+            recording.add(&segment, state.drained + offset);
+        }
+        // Once a part comes without speech ranges, speech stays unknown for the session.
+        state.carry_speech = match (state.carry_speech.take(), &segment.speech) {
+            (Some(mut carry), Some(speech)) => {
+                carry.extend(speech.iter().map(|r| r.start + offset..r.end + offset));
+                Some(carry)
+            }
+            _ => None,
+        };
 
         let chunking = !app_config.manual_mode_config.disable_chunking;
         let transcribe = |samples: Vec<f32>, prompt: Option<&str>| {
@@ -730,6 +680,7 @@ impl TranscriptionProcessor {
                 session_id: segment.session_id.clone(),
                 is_manual: true,
                 partial: false,
+                speech: None,
             };
             tracing::info!("Transcribing manual chunk of {:.1}s", duration);
             Self::transcribe_segment(
@@ -743,28 +694,29 @@ impl TranscriptionProcessor {
                 prompt,
             )
         };
+        let seconds = |s: f32| (s as f64 * segment.sample_rate as f64).round() as usize;
 
         if chunking {
-            let seconds = |s: f32| (s as f64 * segment.sample_rate as f64).round() as usize;
-            let max_seconds = Self::max_chunk_seconds(backend, app_config);
+            let (target_seconds, max_seconds) = Self::chunk_seconds(backend, app_config);
             let max_chunk_samples = seconds(max_seconds);
             // Chunks cut early, at a pause, are transcribed while the user still
             // speaks, so the wait after the stop stays short at any length.
-            let target_samples = seconds(
-                app_config
-                    .manual_mode_config
-                    .chunk_duration_seconds
-                    .min(max_seconds),
-            );
-            let min_chunk_samples = segment.sample_rate * 2;
+            let target_samples = seconds(target_seconds);
+            let min_chunk_samples = seconds(MIN_CHUNK_SECONDS);
             // Cut only with 2 s to spare, so the rest never becomes a tiny chunk
             // that the model hallucinates on.
             while state.carry.len() >= target_samples + min_chunk_samples {
                 let len = state.carry.len();
-                let pauses = find_pause_points(
-                    &state.carry[..len.min(max_chunk_samples)],
-                    segment.sample_rate,
-                );
+                let pauses = state
+                    .carry_speech
+                    .as_deref()
+                    .map_or_else(Vec::new, |speech| {
+                        pause_points(
+                            speech,
+                            len.min(max_chunk_samples),
+                            seconds(MIN_PAUSE_SECONDS),
+                        )
+                    });
                 let early = pauses
                     .iter()
                     .copied()
@@ -776,57 +728,208 @@ impl TranscriptionProcessor {
                     None if len < max_chunk_samples + min_chunk_samples => break,
                     // At the limit: the latest natural pause within it, else a hard cut.
                     None => pauses
-                        .into_iter()
+                        .iter()
+                        .copied()
                         .filter(|&pause| pause > min_chunk_samples && pause <= max_chunk_samples)
                         .max()
                         .unwrap_or(max_chunk_samples),
                 };
                 let chunk: Vec<f32> = state.carry.drain(..split).collect();
+                let start = state.drained;
+                state.drained += split;
+                let speech = state
+                    .carry_speech
+                    .as_mut()
+                    .map(|speech| split_speech(speech, split));
+                // Silence makes models write "Thank you." or "[BLANK_AUDIO]".
+                if speech == Some(0) {
+                    tracing::info!(
+                        "Skipping a silent chunk of {:.1}s",
+                        split as f64 / segment.sample_rate as f64
+                    );
+                    continue;
+                }
                 let prompt = state
                     .texts
                     .last()
                     .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
-                if let Some(text) = transcribe(chunk, prompt.as_deref()) {
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        state.texts.push(text.to_string());
-                    }
+                if let Some(chunk) = transcribe(chunk, prompt.as_deref()) {
+                    state.add_chunk(start, split, chunk, segment.sample_rate);
                 }
             }
         }
 
         if segment.partial {
+            let live = chunking && app_config.manual_mode_config.live_preview;
+            if let Some(send) = preview.filter(|_| live) {
+                if let Some(text) =
+                    state.preview(backend, language, app_config, segment.sample_rate)
+                {
+                    send(text);
+                }
+            }
             return None;
         }
 
         let mut state = guard.take()?;
         drop(guard);
+        match state.carry_speech.as_deref() {
+            Some([]) if !state.carry.is_empty() => {
+                tracing::info!(
+                    "Skipping a silent rest of {:.1}s",
+                    state.carry.len() as f64 / segment.sample_rate as f64
+                );
+                state.carry.clear();
+            }
+            Some([.., last]) => {
+                let keep = last.end + seconds(TAIL_KEEP_SECONDS);
+                state.carry.truncate(keep);
+            }
+            _ => {}
+        }
         if !state.carry.is_empty() {
             let prompt = state
                 .texts
                 .last()
                 .filter(|_| chunking)
                 .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
-            if let Some(text) = transcribe(std::mem::take(&mut state.carry), prompt.as_deref()) {
-                let text = text.trim();
-                if !text.is_empty() {
-                    state.texts.push(text.to_string());
-                }
+            let mut rest = std::mem::take(&mut state.carry);
+            let len = rest.len();
+            rest.resize(len + seconds(TAIL_PAD_SECONDS), 0.0);
+            if let Some(chunk) = transcribe(rest, prompt.as_deref()) {
+                let start = state.drained;
+                state.add_chunk(start, len, chunk, segment.sample_rate);
             }
         }
-        Some(state.texts.join(" "))
+        let record = state.recording.take().map(|recording| {
+            let backend = backend
+                .lock()
+                .as_ref()
+                .map_or_else(String::new, |b| b.capabilities().name.to_string());
+            recording.finish(segment.sample_rate, backend, language)
+        });
+        Some((state.texts.join(" "), record))
     }
 
-    /// Longest audio one backend call gets: the backend's own limit, else the configured chunk.
-    fn max_chunk_seconds(
+    /// The chunk length to aim for and the longest audio one backend call gets.
+    fn chunk_seconds(
         backend: &Arc<Mutex<Option<Arc<TranscriptionBackend>>>>,
         app_config: &SpeechConfig,
-    ) -> f32 {
-        backend
-            .lock()
-            .as_ref()
-            .and_then(|b| b.capabilities().max_audio_duration)
-            .unwrap_or(app_config.manual_mode_config.chunk_duration_seconds)
+    ) -> (f32, f32) {
+        let caps = backend.lock().as_ref().map(|b| b.capabilities());
+        let target = app_config
+            .manual_mode_config
+            .chunk_duration_seconds
+            .or(caps.as_ref().map(|c| c.chunk_duration))
+            .unwrap_or(DEFAULT_CHUNK_SECONDS);
+        // The preview reads the whole next chunk on each pass.
+        let preview = app_config.manual_mode_config.live_preview
+            && !caps.as_ref().is_some_and(|c| c.supports_streaming);
+        let target = if preview {
+            target.min(LIVE_CHUNK_SECONDS)
+        } else {
+            target
+        };
+        match caps.and_then(|c| c.max_audio_duration) {
+            // The last chunk can grow by MIN_CHUNK_SECONDS and the tail pad,
+            // so the target leaves room for both below the backend limit.
+            Some(max) => (target.min(max - MIN_CHUNK_SECONDS - TAIL_PAD_SECONDS), max),
+            None => (target, target),
+        }
+    }
+}
+
+/// Chunk length when no backend is loaded.
+const DEFAULT_CHUNK_SECONDS: f32 = 29.0;
+
+/// One backend call, without the UI state, stats, and error reports of
+/// `transcribe_segment`.
+#[cfg_attr(
+    not(any(
+        feature = "backend-ctranslate2",
+        feature = "backend-whisper-cpp",
+        feature = "backend-moonshine",
+        feature = "backend-parakeet",
+        feature = "backend-nemotron"
+    )),
+    allow(unused_variables)
+)]
+fn run_backend(
+    backend: &TranscriptionBackend,
+    samples: &[f32],
+    sample_rate: usize,
+    language: &str,
+    app_config: &SpeechConfig,
+    initial_prompt: Option<&str>,
+) -> Result<String, crate::backend::TranscriptionError> {
+    #[cfg(feature = "backend-whisper-cpp")]
+    let whisper_cpp_options = {
+        let mut options = app_config.whisper_cpp_options.clone();
+        if let Some(prompt) = initial_prompt.filter(|prompt| !prompt.is_empty()) {
+            // Keep the configured vocabulary ahead of the chunk context.
+            options.initial_prompt = Some(
+                match options.initial_prompt.as_deref().filter(|v| !v.is_empty()) {
+                    Some(vocabulary) => format!("{vocabulary} {prompt}"),
+                    None => prompt.to_string(),
+                },
+            );
+        }
+        options
+    };
+    match backend {
+        #[cfg(feature = "backend-ctranslate2")]
+        crate::backend::TranscriptionBackend::CTranslate2(ct2_backend) => ct2_backend.transcribe(
+            samples,
+            language,
+            &app_config.common_transcription_options,
+            &app_config.ctranslate2_options,
+            sample_rate,
+        ),
+        #[cfg(feature = "backend-whisper-cpp")]
+        crate::backend::TranscriptionBackend::WhisperCpp(whisper_cpp_backend) => {
+            whisper_cpp_backend.transcribe(
+                samples,
+                language,
+                &app_config.common_transcription_options,
+                &whisper_cpp_options,
+                sample_rate,
+            )
+        }
+        #[cfg(feature = "backend-moonshine")]
+        crate::backend::TranscriptionBackend::Moonshine(moonshine_backend) => moonshine_backend
+            .transcribe(
+                samples,
+                language,
+                &app_config.common_transcription_options,
+                &app_config.moonshine_options,
+                sample_rate,
+            ),
+        #[cfg(feature = "backend-parakeet")]
+        crate::backend::TranscriptionBackend::Parakeet(parakeet_backend) => parakeet_backend
+            .transcribe(
+                samples,
+                language,
+                &app_config.common_transcription_options,
+                &app_config.parakeet_options,
+                sample_rate,
+            ),
+        #[cfg(feature = "backend-nemotron")]
+        crate::backend::TranscriptionBackend::Nemotron(nemotron_backend) => nemotron_backend
+            .transcribe(
+                samples,
+                language,
+                &app_config.common_transcription_options,
+                &app_config.nemotron_options,
+                sample_rate,
+            ),
+        #[cfg(not(any(
+            feature = "backend-ctranslate2",
+            feature = "backend-whisper-cpp",
+            feature = "backend-moonshine",
+            feature = "backend-parakeet",
+            feature = "backend-nemotron"
+        )))]
+        _ => unreachable!("no transcription backend variants are enabled"),
     }
 }
 
@@ -838,5 +941,220 @@ struct ManualAssembly {
     session_id: Option<String>,
     /// Audio not yet transcribed.
     carry: Vec<f32>,
+    /// Speech ranges in `carry`. `None` when the live VAD did not run.
+    carry_speech: Option<Vec<Range<usize>>>,
     texts: Vec<String>,
+    preview: Preview,
+    /// Session samples already cut from the front of `carry`.
+    drained: usize,
+    /// Kept only when `record_sessions` is on.
+    recording: Option<Recording>,
+}
+
+/// Live text of the session while it records.
+#[derive(Default)]
+struct Preview {
+    /// No preview before this time, so a slow model keeps up with the audio.
+    next_at: Option<Instant>,
+    /// Session sample where the previewed audio starts.
+    open_start: usize,
+    /// Words of the previewed audio that two passes in a row agreed on. They
+    /// stay until the chunk that holds them is transcribed.
+    stable: Vec<String>,
+    /// The words after `stable` in the last pass.
+    last_rest: Vec<String>,
+    /// The last stable and tentative text sent.
+    sent: (String, String),
+    /// A pass took too long; no more previews in this session.
+    off: bool,
+}
+
+impl ManualAssembly {
+    /// The session text so far, and the newest words that may still change.
+    /// The preview transcribes the same audio as the next chunk, or the rest
+    /// at Stop, so the live text and the final text match closely. `None` when
+    /// nothing changed, or when the next preview is not due yet.
+    fn preview(
+        &mut self,
+        backend: &Arc<Mutex<Option<Arc<TranscriptionBackend>>>>,
+        language: &str,
+        app_config: &SpeechConfig,
+        sample_rate: usize,
+    ) -> Option<(String, String)> {
+        let started = Instant::now();
+        if self.preview.off || self.preview.next_at.is_some_and(|at| started < at) {
+            return None;
+        }
+        let backend = backend.lock().as_ref().map(Arc::clone)?;
+        // A streaming backend sends its own live text.
+        if backend.supports_streaming() {
+            return None;
+        }
+        let seconds = |s: f32| (s as f64 * sample_rate as f64).round() as usize;
+        let first = self.preview.next_at.is_none();
+        let len = self.carry.len();
+        // Only a long run without a pause exceeds this; then the start is not shown.
+        let from = len.saturating_sub(seconds(PREVIEW_MAX_SECONDS));
+        let heard = self
+            .carry_speech
+            .as_deref()
+            .is_none_or(|speech| speech_in(speech, &(from..len)) >= seconds(0.1));
+        let open = if heard {
+            let mut samples = self.carry[from..].to_vec();
+            samples.resize(samples.len() + seconds(TAIL_PAD_SECONDS), 0.0);
+            let prompt = self
+                .texts
+                .last()
+                .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
+            match run_backend(
+                &backend,
+                &samples,
+                sample_rate,
+                language,
+                app_config,
+                prompt.as_deref(),
+            ) {
+                Ok(text) => {
+                    post_processor::post_process_text(text, &app_config.post_process_config)
+                }
+                Err(e) => {
+                    tracing::debug!("Preview failed: {e}");
+                    String::new()
+                }
+            }
+        } else {
+            String::new()
+        };
+
+        // A chunk was cut: the old words belong to audio that is transcribed now.
+        if self.preview.open_start != self.drained + from {
+            self.preview.open_start = self.drained + from;
+            self.preview.stable.clear();
+            self.preview.last_rest.clear();
+        }
+        // The newest words change from pass to pass. A word is shown as stable
+        // once two passes in a row agree on it, and it is not taken back.
+        let rest: Vec<String> = open
+            .split_whitespace()
+            .skip(self.preview.stable.len())
+            .map(str::to_string)
+            .collect();
+        let agreed = rest
+            .iter()
+            .zip(&self.preview.last_rest)
+            .take_while(|(a, b)| same_word(a, b))
+            .count();
+        self.preview.stable.extend_from_slice(&rest[..agreed]);
+        self.preview.last_rest = rest[agreed..].to_vec();
+        let text = self
+            .texts
+            .iter()
+            .cloned()
+            .chain((!self.preview.stable.is_empty()).then(|| self.preview.stable.join(" ")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let tentative = self.preview.last_rest.join(" ");
+
+        let cost = started.elapsed();
+        self.preview.next_at = Some(started + PREVIEW_INTERVAL.max(2 * cost));
+        if first {
+            tracing::info!("Live preview: first pass took {} ms", cost.as_millis());
+        }
+        // Stop waits for a running pass, so a slow model must not keep previewing.
+        if cost > PREVIEW_GIVE_UP {
+            self.preview.off = true;
+            tracing::info!(
+                "Live preview: off for this session, a pass took {} ms",
+                cost.as_millis()
+            );
+        }
+        let update = (text, tentative);
+        if update == self.preview.sent {
+            return None;
+        }
+        self.preview.sent = update.clone();
+        Some(update)
+    }
+
+    /// Keeps a transcribed chunk that starts `start` samples into the session.
+    fn add_chunk(&mut self, start: usize, len: usize, chunk: ChunkText, sample_rate: usize) {
+        let text = chunk.text.trim().to_string();
+        if let Some(recording) = &mut self.recording {
+            let at = |sample: usize| sample as f64 / sample_rate as f64;
+            recording.chunks.push(ChunkRecord {
+                start: at(start),
+                end: at(start + len),
+                raw_text: chunk.raw,
+                text: text.clone(),
+                inference_secs: chunk.inference_secs,
+            });
+        }
+        if !text.is_empty() {
+            self.texts.push(text);
+        }
+    }
+}
+
+/// The text of one backend call.
+struct ChunkText {
+    raw: String,
+    text: String,
+    inference_secs: f32,
+}
+
+/// The audio and chunks of a session, kept for its `SessionRecord`.
+struct Recording {
+    audio: Vec<i16>,
+    /// Speech ranges in session samples. `None` once a part came without them.
+    speech: Option<Vec<Range<usize>>>,
+    chunks: Vec<ChunkRecord>,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            audio: Vec::new(),
+            speech: Some(Vec::new()),
+            chunks: Vec::new(),
+        }
+    }
+}
+
+impl Recording {
+    /// Adds a part that starts `at` samples into the session.
+    fn add(&mut self, segment: &AudioSegment, at: usize) {
+        self.audio.extend(
+            segment
+                .samples
+                .iter()
+                .map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16),
+        );
+        match (&mut self.speech, &segment.speech) {
+            (Some(all), Some(part)) => {
+                for range in part {
+                    let range = range.start + at..range.end + at;
+                    // A range that crosses a part end comes in both parts.
+                    match all.last_mut() {
+                        Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+                        _ => all.push(range),
+                    }
+                }
+            }
+            _ => self.speech = None,
+        }
+    }
+
+    fn finish(self, sample_rate: usize, backend: String, language: &str) -> SessionRecord {
+        let at = |sample: usize| sample as f64 / sample_rate as f64;
+        SessionRecord {
+            audio: self.audio,
+            sample_rate: sample_rate as u32,
+            backend,
+            language: language.to_string(),
+            speech: self
+                .speech
+                .map(|speech| speech.iter().map(|r| (at(r.start), at(r.end))).collect()),
+            chunks: self.chunks,
+        }
+    }
 }

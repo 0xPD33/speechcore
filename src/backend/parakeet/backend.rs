@@ -45,7 +45,9 @@ impl ParakeetBackend {
     pub fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             name: "Parakeet TDT",
-            max_audio_duration: Some(90.0), // TDT decoder limited to ~10K steps ≈ ~100s; 90s safe margin
+            // Encoder attention memory grows with the square of the length.
+            max_audio_duration: Some(90.0),
+            chunk_duration: 60.0,
             supported_languages: Some(vec![
                 "en".into(),
                 "de".into(),

@@ -4,10 +4,10 @@
 //!   ~/.cache/speechcore/models/nemotron-3.5-asr-streaming-0.6b-int4/{*.onnx,vocab.txt,sample1.wav}
 //!
 //! Ignored by default (needs the ~790MB model). Run explicitly:
-//!   cargo test --features "ort-cpu,backend-nemotron,wav-output" \
+//!   cargo test --features "ort-cpu,backend-nemotron" \
 //!     --test nemotron_offline -- --ignored --nocapture
 
-#![cfg(all(feature = "backend-nemotron", feature = "wav-output"))]
+#![cfg(feature = "backend-nemotron")]
 
 use speechcore::backend::nemotron::NemotronBackend;
 use speechcore::config::{CommonTranscriptionOptions, NemotronOptions};

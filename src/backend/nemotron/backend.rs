@@ -55,6 +55,7 @@ impl NemotronBackend {
         BackendCapabilities {
             name: "nemotron-3.5-asr",
             max_audio_duration: None,
+            chunk_duration: 29.0,
             supported_languages: Some(
                 lang::SUPPORTED_LOCALES
                     .iter()
