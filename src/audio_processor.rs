@@ -13,8 +13,8 @@ use crate::state::AudioVisualizationData;
 use crate::transcription_stats::TranscriptionStats;
 
 /// How much manual audio gathers before it goes to transcription as a part.
-/// Parts are short, so the live preview always has the newest audio.
-const MANUAL_PART_SAMPLES: usize = crate::config::SAMPLE_RATE / 2;
+/// 5120 samples (320 ms, 5 capture buffers) keeps live preview responsive.
+const MANUAL_PART_SAMPLES: usize = 5120;
 /// Samples per live VAD frame.
 const VAD_FRAME: usize = 512;
 /// Non-speech frames (160 ms) after which the speaker counts as quiet.
@@ -97,6 +97,7 @@ impl ManualBuffer {
 pub struct AudioProcessor {
     running: Arc<AtomicBool>,
     recording: Arc<AtomicBool>,
+    state_notify: Option<Arc<tokio::sync::Notify>>,
     transcript_history: Arc<RwLock<String>>,
     audio_processor: Arc<Mutex<SileroVad>>,
     audio_visualization_data: Arc<RwLock<AudioVisualizationData>>,
@@ -172,6 +173,7 @@ impl AudioProcessor {
         Self {
             running,
             recording,
+            state_notify: None,
             transcript_history,
             audio_processor,
             audio_visualization_data,
@@ -193,10 +195,16 @@ impl AudioProcessor {
         }
     }
 
+    pub(crate) fn with_state_notify(mut self, state_notify: Arc<tokio::sync::Notify>) -> Self {
+        self.state_notify = Some(state_notify);
+        self
+    }
+
     /// Starts audio processing
     pub fn start(&self, mut rx: mpsc::Receiver<Vec<f32>>) -> tokio::task::JoinHandle<()> {
         let running = self.running.clone();
         let recording = self.recording.clone();
+        let state_notify = self.state_notify.clone();
         let transcript_history = self.transcript_history.clone();
         let audio_processor = self.audio_processor.clone();
         let audio_visualization_data = self.audio_visualization_data.clone();
@@ -229,9 +237,9 @@ impl AudioProcessor {
             // Tracks whether a streaming utterance is currently open.
             let mut stream_active = false;
 
-            while running.load(Ordering::Relaxed) {
+            while running.load(Ordering::Acquire) {
                 // Check if we should be processing audio or just doing decay animation
-                let is_recording = recording.load(Ordering::Relaxed);
+                let is_recording = recording.load(Ordering::Acquire);
 
                 if !is_recording {
                     // Recording stopped mid-utterance: close any open stream.
@@ -242,11 +250,11 @@ impl AudioProcessor {
 
                     // When paused, decay spectrogram to zero instead of clearing immediately.
                     // Only keep the tight 60 Hz loop while there is data to animate.
-                    let sleep_duration = {
+                    let should_animate = {
                         // Use minimal lock scope for performance
                         let mut audio_data = audio_visualization_data.write();
 
-                        let should_animate = if !audio_data.samples.is_empty() {
+                        let animate = if !audio_data.samples.is_empty() {
                             // Gradually decay samples toward zero for smooth fade-out effect
                             for sample in &mut audio_data.samples {
                                 *sample *= 0.95; // Exponential decay factor
@@ -272,17 +280,22 @@ impl AudioProcessor {
                         };
 
                         audio_data.is_speaking = false; // No longer speaking when paused
-
-                        // Return appropriate sleep duration based on animation state
-                        if should_animate {
-                            Duration::from_millis(16) // 60 FPS for smooth animation
-                        } else {
-                            Duration::from_millis(100) // Slower poll when idle
-                        }
-                    }; // Release lock before sleep
+                        animate
+                    }; // Release lock before waiting
 
                     preroll_buffer.clear();
-                    tokio::time::sleep(sleep_duration).await;
+                    if should_animate {
+                        tokio::time::sleep(Duration::from_millis(16)).await;
+                    } else if let Some(ref notify) = state_notify {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if running.load(Ordering::Acquire) && !recording.load(Ordering::Acquire) {
+                            notified.await;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     continue;
                 }
 
@@ -358,6 +371,9 @@ impl AudioProcessor {
                                 }
 
                                 if let Some(stop) = stop {
+                                    if let Some(ref notify) = state_notify {
+                                        notify.notify_waiters();
+                                    }
                                     let _ = manual_session_tx.send(stop).await;
                                 }
                             }

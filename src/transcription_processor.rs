@@ -10,6 +10,8 @@ pub struct SessionLedger {
     // ponytail: a session cancelled while recording never finishes, so its id
     // stays here; one short string per cancel.
     cancelled: HashSet<String>,
+    /// Wakes waiters whenever a session finishes or is cancelled.
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl SessionLedger {
@@ -21,6 +23,7 @@ impl SessionLedger {
     pub(crate) fn cancel(&mut self, recording: Option<String>) -> Option<String> {
         let session_id = recording.or_else(|| self.awaiting.pop())?;
         self.cancelled.insert(session_id.clone());
+        self.changed.notify_waiters();
         Some(session_id)
     }
 
@@ -29,10 +32,17 @@ impl SessionLedger {
         self.awaiting.iter().any(|id| id == session_id)
     }
 
+    /// Returns a handle notified whenever a session finishes or is cancelled.
+    pub(crate) fn notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.changed.clone()
+    }
+
     /// Marks a session's transcript as out. Returns whether it was cancelled.
     fn finish(&mut self, session_id: &str) -> bool {
         self.awaiting.retain(|id| id != session_id);
-        self.cancelled.remove(session_id)
+        let cancelled = self.cancelled.remove(session_id);
+        self.changed.notify_waiters();
+        cancelled
     }
 }
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,9 +73,14 @@ fn extract_prompt_context(text: &str, max_words: usize) -> String {
 
 /// Shortest audio that remains after a chunk is cut.
 const MIN_CHUNK_SECONDS: f32 = 2.0;
-/// Shortest time between two previews, and the most audio one preview reads.
-const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-const PREVIEW_MAX_SECONDS: f32 = 25.0;
+/// Shortest time between two previews; matches the 320 ms manual part size with margin.
+const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(300);
+/// Lock completed preview speech at a pause once the open window grows past this.
+const PREVIEW_COMMIT_SECONDS: f32 = 8.0;
+/// Audio kept after a preview anchor pause so the newest phrase keeps context.
+const PREVIEW_MIN_TAIL_SECONDS: f32 = 2.0;
+/// Most audio one preview pass reads when the speaker does not pause.
+const PREVIEW_MAX_SECONDS: f32 = 16.0;
 /// A pass longer than this ends the previews of the session.
 const PREVIEW_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(2);
 /// With live text, chunks aim for this length, so each preview pass stays short.
@@ -99,13 +114,42 @@ fn pause_points(speech: &[Range<usize>], len: usize, min_pause: usize) -> Vec<us
 
 /// Whether two words are the same apart from case and punctuation.
 fn same_word(a: &str, b: &str) -> bool {
-    let letters = |w: &str| {
+    fn letters(w: &str) -> impl Iterator<Item = char> + '_ {
         w.chars()
             .filter(|c| c.is_alphanumeric())
             .flat_map(char::to_lowercase)
-            .collect::<String>()
-    };
-    letters(a) == letters(b)
+    }
+    letters(a).eq(letters(b))
+}
+
+/// Finds where the text after `prefix` begins in `words`, tolerating small
+/// word-count shifts near the boundary (e.g. "want to" <-> "wanna").
+fn suffix_after_words(words: &[&str], prefix: &[&str]) -> usize {
+    if prefix.is_empty() {
+        return 0;
+    }
+    let p_len = prefix.len();
+    let w_len = words.len();
+    let tail_k = p_len.min(3);
+    if p_len <= w_len
+        && (0..tail_k).all(|i| same_word(words[p_len - tail_k + i], prefix[p_len - tail_k + i]))
+    {
+        return p_len;
+    }
+    for k in (1..=tail_k).rev() {
+        let tail = &prefix[p_len - k..];
+        for delta in [1isize, -1, 2, -2, 3, -3, 4, -4] {
+            let end = p_len as isize + delta;
+            if end < k as isize || end > w_len as isize {
+                continue;
+            }
+            let end = end as usize;
+            if (0..k).all(|i| same_word(words[end - k + i], tail[i])) {
+                return end;
+            }
+        }
+    }
+    p_len.min(w_len)
 }
 
 /// Speech samples of `speech` inside `range`.
@@ -142,6 +186,7 @@ pub struct TranscriptionProcessor {
     language: Arc<RwLock<String>>,
     app_config: Arc<SpeechConfig>,
     running: Arc<AtomicBool>,
+    state_notify: Option<Arc<tokio::sync::Notify>>,
     transcription_done_tx: mpsc::UnboundedSender<()>,
     transcription_stats: Arc<Mutex<TranscriptionStats>>,
     audio_visualization_data: Arc<RwLock<AudioVisualizationData>>,
@@ -169,12 +214,18 @@ impl TranscriptionProcessor {
             language,
             app_config,
             running,
+            state_notify: None,
             transcription_done_tx,
             transcription_stats,
             audio_visualization_data,
             backend_status,
             session_ledger,
         }
+    }
+
+    pub(crate) fn with_state_notify(mut self, state_notify: Arc<tokio::sync::Notify>) -> Self {
+        self.state_notify = Some(state_notify);
+        self
     }
 
     /// Transcribe an audio segment using the backend.
@@ -272,6 +323,7 @@ impl TranscriptionProcessor {
                 segment.sample_rate,
                 language,
                 app_config,
+                &app_config.common_transcription_options,
                 initial_prompt,
             );
 
@@ -538,6 +590,7 @@ impl TranscriptionProcessor {
         let language = self.language.clone();
         let app_config = self.app_config.clone();
         let running = self.running.clone();
+        let state_notify = self.state_notify.clone();
         let transcription_done_tx = self.transcription_done_tx.clone();
         let transcription_stats = self.transcription_stats.clone();
         let audio_visualization_data = self.audio_visualization_data.clone();
@@ -554,17 +607,33 @@ impl TranscriptionProcessor {
             // When recording is false, no segments are received from AudioProcessor,
             // so this task naturally idles until recording is resumed
             loop {
-                let segment = if running.load(Ordering::Relaxed) {
-                    // Wakes up to notice shutdown; the senders outlive this task.
-                    match tokio::time::timeout(
-                        std::time::Duration::from_millis(100),
-                        segment_rx.recv(),
-                    )
-                    .await
-                    {
-                        Ok(Some(segment)) => segment,
-                        Ok(None) => break,
-                        Err(_) => continue,
+                let segment = if running.load(Ordering::Acquire) {
+                    if let Some(ref notify) = state_notify {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if !running.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        tokio::select! {
+                            seg = segment_rx.recv() => match seg {
+                                Some(segment) => segment,
+                                None => break,
+                            },
+                            _ = notified => continue,
+                        }
+                    } else {
+                        // Fallback poll when constructed without a coordinator notifier.
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            segment_rx.recv(),
+                        )
+                        .await
+                        {
+                            Ok(Some(segment)) => segment,
+                            Ok(None) => break,
+                            Err(_) => continue,
+                        }
                     }
                 } else {
                     // Before shutting down, process any remaining segments
@@ -860,6 +929,7 @@ fn run_backend(
     sample_rate: usize,
     language: &str,
     app_config: &SpeechConfig,
+    common_options: &crate::config::CommonTranscriptionOptions,
     initial_prompt: Option<&str>,
 ) -> Result<String, crate::backend::TranscriptionError> {
     #[cfg(feature = "backend-whisper-cpp")]
@@ -881,7 +951,7 @@ fn run_backend(
         crate::backend::TranscriptionBackend::CTranslate2(ct2_backend) => ct2_backend.transcribe(
             samples,
             language,
-            &app_config.common_transcription_options,
+            common_options,
             &app_config.ctranslate2_options,
             sample_rate,
         ),
@@ -890,7 +960,7 @@ fn run_backend(
             whisper_cpp_backend.transcribe(
                 samples,
                 language,
-                &app_config.common_transcription_options,
+                common_options,
                 &whisper_cpp_options,
                 sample_rate,
             )
@@ -900,7 +970,7 @@ fn run_backend(
             .transcribe(
                 samples,
                 language,
-                &app_config.common_transcription_options,
+                common_options,
                 &app_config.moonshine_options,
                 sample_rate,
             ),
@@ -909,7 +979,7 @@ fn run_backend(
             .transcribe(
                 samples,
                 language,
-                &app_config.common_transcription_options,
+                common_options,
                 &app_config.parakeet_options,
                 sample_rate,
             ),
@@ -918,7 +988,7 @@ fn run_backend(
             .transcribe(
                 samples,
                 language,
-                &app_config.common_transcription_options,
+                common_options,
                 &app_config.nemotron_options,
                 sample_rate,
             ),
@@ -956,8 +1026,20 @@ struct ManualAssembly {
 struct Preview {
     /// No preview before this time, so a slow model keeps up with the audio.
     next_at: Option<Instant>,
+    /// Session sample where the open preview audio starts (at or after `drained`).
+    anchor: usize,
+    /// Preview text locked at pauses between `drained` and `anchor`.
+    locked_texts: Vec<String>,
     /// Session sample where the previewed audio starts.
     open_start: usize,
+    /// Number of committed chunks seen by the last preview pass.
+    last_texts_len: usize,
+    /// Number of locked preview spans seen by the last preview pass.
+    last_locked_len: usize,
+    /// Session sample where the last VAD speech ended at the previous pass.
+    last_speech_end: Option<usize>,
+    /// Speech sample count in the preview window at the previous pass.
+    last_speech_samples: usize,
     /// Words of the previewed audio that two passes in a row agreed on. They
     /// stay until the chunk that holds them is transcribed.
     stable: Vec<String>,
@@ -970,10 +1052,20 @@ struct Preview {
 }
 
 impl ManualAssembly {
+    fn compose_preview_text(&self) -> String {
+        self.texts
+            .iter()
+            .chain(&self.preview.locked_texts)
+            .cloned()
+            .chain((!self.preview.stable.is_empty()).then(|| self.preview.stable.join(" ")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// The session text so far, and the newest words that may still change.
-    /// The preview transcribes the same audio as the next chunk, or the rest
-    /// at Stop, so the live text and the final text match closely. `None` when
-    /// nothing changed, or when the next preview is not due yet.
+    /// The preview transcribes the audio after its rolling pause anchor, so
+    /// inference cost stays bounded on long recordings. `None` when nothing
+    /// changed, or when the next preview is not due yet.
     fn preview(
         &mut self,
         backend: &Arc<Mutex<Option<Arc<TranscriptionBackend>>>>,
@@ -992,19 +1084,138 @@ impl ManualAssembly {
         }
         let seconds = |s: f32| (s as f64 * sample_rate as f64).round() as usize;
         let first = self.preview.next_at.is_none();
+
+        // A real chunk was committed: reset preview state to the new carry start.
+        if self.preview.anchor < self.drained {
+            self.preview.anchor = self.drained;
+            self.preview.locked_texts.clear();
+            self.preview.open_start = self.drained;
+            self.preview.stable.clear();
+            self.preview.last_rest.clear();
+            self.preview.last_speech_end = None;
+            self.preview.last_speech_samples = 0;
+        }
+
+        // Force greedy decoding for interim previews; final transcription keeps beam_size.
+        let mut preview_options = app_config.common_transcription_options.clone();
+        preview_options.beam_size = 1;
+
         let len = self.carry.len();
+        let anchor_in_carry = self.preview.anchor - self.drained;
+        let min_tail = seconds(PREVIEW_MIN_TAIL_SECONDS);
+        let commit_trigger = seconds(PREVIEW_COMMIT_SECONDS) + min_tail;
+
+        // Lock completed phrases at a VAD pause so the open preview window stays short.
+        if len - anchor_in_carry >= commit_trigger {
+            if let Some(speech) = self.carry_speech.as_deref() {
+                let min_commit = anchor_in_carry + seconds(4.0);
+                let max_commit = len - min_tail;
+                let split = pause_points(speech, len, seconds(MIN_PAUSE_SECONDS))
+                    .into_iter()
+                    .filter(|&p| p >= min_commit && p <= max_commit)
+                    .max();
+                if let Some(split) = split {
+                    let has_speech = speech_in(speech, &(anchor_in_carry..split)) >= seconds(0.1);
+                    let lock_result = if has_speech {
+                        let pad = seconds(TAIL_PAD_SECONDS);
+                        let mut samples = Vec::with_capacity(split - anchor_in_carry + pad);
+                        samples.extend_from_slice(&self.carry[anchor_in_carry..split]);
+                        samples.resize(samples.len() + pad, 0.0);
+                        let prompt = self
+                            .preview
+                            .locked_texts
+                            .last()
+                            .or(self.texts.last())
+                            .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
+                        run_backend(
+                            &backend,
+                            &samples,
+                            sample_rate,
+                            language,
+                            app_config,
+                            &preview_options,
+                            prompt.as_deref(),
+                        )
+                        .map(|raw| {
+                            post_processor::post_process_text(raw, &app_config.post_process_config)
+                        })
+                    } else {
+                        Ok(String::new())
+                    };
+                    if let Ok(locked_text) = lock_result {
+                        let prev_stable = std::mem::take(&mut self.preview.stable);
+                        let trimmed = locked_text.trim();
+                        if !trimmed.is_empty() {
+                            self.preview.locked_texts.push(trimmed.to_string());
+                        }
+                        self.preview.anchor = self.drained + split;
+                        self.preview.open_start = self.preview.anchor;
+                        self.preview.last_speech_end = None;
+                        self.preview.last_speech_samples = 0;
+                        // Keep remaining stable words in `last_rest` so matching words
+                        // in the new tail promote straight back to `stable`.
+                        let locked_words: Vec<&str> = trimmed.split_whitespace().collect();
+                        let prev_refs: Vec<&str> = prev_stable.iter().map(String::as_str).collect();
+                        let tail_offset = suffix_after_words(&prev_refs, &locked_words);
+                        self.preview.last_rest = prev_stable[tail_offset..].to_vec();
+                    }
+                }
+            }
+        }
+
+        let anchor_in_carry = self.preview.anchor - self.drained;
         // Only a long run without a pause exceeds this; then the start is not shown.
-        let from = len.saturating_sub(seconds(PREVIEW_MAX_SECONDS));
+        let from = anchor_in_carry.max(len.saturating_sub(seconds(PREVIEW_MAX_SECONDS)));
+        let open_start = self.drained + from;
+
+        // Skip re-transcribing the same audio during silent pauses, and promote
+        // lingering tentative words to stable at zero inference cost.
+        if let Some(speech) = self.carry_speech.as_deref() {
+            let speech_samples = speech_in(speech, &(from..len));
+            let speech_end = speech
+                .iter()
+                .filter(|r| r.end > from)
+                .map(|r| self.drained + r.end.min(len))
+                .max();
+            if self.preview.next_at.is_some()
+                && self.preview.open_start == open_start
+                && self.preview.last_texts_len == self.texts.len()
+                && self.preview.last_locked_len == self.preview.locked_texts.len()
+                && speech_end == self.preview.last_speech_end
+                && speech_samples == self.preview.last_speech_samples
+            {
+                self.preview.next_at = Some(started + PREVIEW_INTERVAL);
+                if !self.preview.last_rest.is_empty() {
+                    self.preview.stable.append(&mut self.preview.last_rest);
+                    let update = (self.compose_preview_text(), String::new());
+                    if update != self.preview.sent {
+                        self.preview.sent = update.clone();
+                        return Some(update);
+                    }
+                }
+                return None;
+            }
+            self.preview.last_speech_end = speech_end;
+            self.preview.last_speech_samples = speech_samples;
+        }
+        self.preview.last_texts_len = self.texts.len();
+        self.preview.last_locked_len = self.preview.locked_texts.len();
+
+        let pass_started = Instant::now();
         let heard = self
             .carry_speech
             .as_deref()
             .is_none_or(|speech| speech_in(speech, &(from..len)) >= seconds(0.1));
         let open = if heard {
-            let mut samples = self.carry[from..].to_vec();
-            samples.resize(samples.len() + seconds(TAIL_PAD_SECONDS), 0.0);
+            let pad = seconds(TAIL_PAD_SECONDS);
+            let mut samples = Vec::with_capacity(len - from + pad);
+            samples.extend_from_slice(&self.carry[from..]);
+            samples.resize(samples.len() + pad, 0.0);
             let prompt = self
-                .texts
+                .preview
+                .locked_texts
                 .last()
+                .or(self.texts.last())
                 .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
             match run_backend(
                 &backend,
@@ -1012,6 +1223,7 @@ impl ManualAssembly {
                 sample_rate,
                 language,
                 app_config,
+                &preview_options,
                 prompt.as_deref(),
             ) {
                 Ok(text) => {
@@ -1026,46 +1238,46 @@ impl ManualAssembly {
             String::new()
         };
 
-        // A chunk was cut: the old words belong to audio that is transcribed now.
-        if self.preview.open_start != self.drained + from {
-            self.preview.open_start = self.drained + from;
+        // The preview window slid forward: clear words from before the window.
+        if self.preview.open_start != open_start {
+            self.preview.open_start = open_start;
             self.preview.stable.clear();
             self.preview.last_rest.clear();
         }
         // The newest words change from pass to pass. A word is shown as stable
         // once two passes in a row agree on it, and it is not taken back.
-        let rest: Vec<String> = open
-            .split_whitespace()
-            .skip(self.preview.stable.len())
-            .map(str::to_string)
-            .collect();
+        let open_words: Vec<&str> = open.split_whitespace().collect();
+        let stable_refs: Vec<&str> = self.preview.stable.iter().map(String::as_str).collect();
+        let rest_start = suffix_after_words(&open_words, &stable_refs);
+        let rest = &open_words[rest_start..];
         let agreed = rest
             .iter()
             .zip(&self.preview.last_rest)
             .take_while(|(a, b)| same_word(a, b))
             .count();
-        self.preview.stable.extend_from_slice(&rest[..agreed]);
-        self.preview.last_rest = rest[agreed..].to_vec();
-        let text = self
-            .texts
-            .iter()
-            .cloned()
-            .chain((!self.preview.stable.is_empty()).then(|| self.preview.stable.join(" ")))
-            .collect::<Vec<_>>()
-            .join(" ");
+        self.preview
+            .stable
+            .extend(rest[..agreed].iter().map(|w| (*w).to_string()));
+        self.preview.last_rest = rest[agreed..].iter().map(|w| (*w).to_string()).collect();
+
+        let text = self.compose_preview_text();
         let tentative = self.preview.last_rest.join(" ");
 
-        let cost = started.elapsed();
-        self.preview.next_at = Some(started + PREVIEW_INTERVAL.max(2 * cost));
+        let open_cost = pass_started.elapsed();
+        let total_cost = started.elapsed();
+        self.preview.next_at = Some(started + PREVIEW_INTERVAL.max(2 * total_cost));
         if first {
-            tracing::info!("Live preview: first pass took {} ms", cost.as_millis());
+            tracing::info!(
+                "Live preview: first pass took {} ms",
+                total_cost.as_millis()
+            );
         }
         // Stop waits for a running pass, so a slow model must not keep previewing.
-        if cost > PREVIEW_GIVE_UP {
+        if open_cost > PREVIEW_GIVE_UP {
             self.preview.off = true;
             tracing::info!(
                 "Live preview: off for this session, a pass took {} ms",
-                cost.as_millis()
+                open_cost.as_millis()
             );
         }
         let update = (text, tentative);

@@ -259,6 +259,7 @@ pub struct RealTimeTranscriber {
     // State control
     running: Arc<AtomicBool>,
     recording: Arc<AtomicBool>,
+    state_notify: Arc<tokio::sync::Notify>,
 
     // Model and parameters
     backend: Arc<Mutex<Option<Arc<TranscriptionBackend>>>>,
@@ -448,6 +449,7 @@ impl RealTimeTranscriber {
             transcript_rx,
             running,
             recording,
+            state_notify: Arc::new(tokio::sync::Notify::new()),
             backend,
             backend_ready,
             language: Arc::new(RwLock::new(app_config.general_config.language.clone())),
@@ -531,22 +533,26 @@ impl RealTimeTranscriber {
             self.audio_visualization_data.clone(),
             self.backend_status.clone(),
             self.session_ledger.clone(),
-        );
+        )
+        .with_state_notify(self.state_notify.clone());
 
         // Initialize audio processor
-        let audio_processor = Arc::new(AudioProcessor::new(
-            self.running.clone(),
-            self.recording.clone(),
-            self.transcript_history.clone(),
-            self.audio_processor.clone(),
-            self.audio_visualization_data.clone(),
-            self.segment_tx.clone(),
-            self.transcription_mode.clone(),
-            self.transcription_stats.clone(),
-            self.manual_session_tx.clone(),
-            self.stream_tx.clone(),
-            (*self.app_config).clone(),
-        ));
+        let audio_processor = Arc::new(
+            AudioProcessor::new(
+                self.running.clone(),
+                self.recording.clone(),
+                self.transcript_history.clone(),
+                self.audio_processor.clone(),
+                self.audio_visualization_data.clone(),
+                self.segment_tx.clone(),
+                self.transcription_mode.clone(),
+                self.transcription_stats.clone(),
+                self.manual_session_tx.clone(),
+                self.stream_tx.clone(),
+                (*self.app_config).clone(),
+            )
+            .with_state_notify(self.state_notify.clone()),
+        );
 
         // Store reference for manual transcription
         self.audio_processor_ref = Some(audio_processor.clone());
@@ -587,6 +593,7 @@ impl RealTimeTranscriber {
         let transcription_mode = self.transcription_mode.clone(); // Shared reference
         let running = self.running.clone();
         let recording = self.recording.clone();
+        let state_notify = self.state_notify.clone();
         let transcript_history = self.transcript_history.clone();
         let audio_visualization_data = self.audio_visualization_data.clone();
         let audio_processor_ref = self.audio_processor_ref.clone();
@@ -599,7 +606,13 @@ impl RealTimeTranscriber {
         let session_ledger = self.session_ledger.clone();
 
         self.manual_session_handle = Some(tokio::spawn(async move {
-            while running.load(Ordering::Relaxed) {
+            while running.load(Ordering::Acquire) {
+                let notified = state_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !running.load(Ordering::Acquire) {
+                    break;
+                }
                 tokio::select! {
                     command = manual_session_rx.recv() => {
                         if let Some(cmd) = command {
@@ -607,7 +620,7 @@ impl RealTimeTranscriber {
                                 ManualSessionCommand::Toggle => {
                                     let mode = TranscriptionMode::from_u8(transcription_mode.load(Ordering::Relaxed));
                                     if mode == TranscriptionMode::RealTime {
-                                        Self::toggle_capture(&audio_capture, &recording, feedback_sink.as_deref(), &backend_status);
+                                        Self::toggle_capture(&audio_capture, &recording, &state_notify, feedback_sink.as_deref(), &backend_status);
                                         continue;
                                     }
                                     if current_manual_session.lock().is_some() {
@@ -727,7 +740,8 @@ impl RealTimeTranscriber {
                                         }
 
                                         // Set the flag only after the stream runs (prevents dropping initial audio)
-                                        recording.store(true, Ordering::Relaxed);
+                                        recording.store(true, Ordering::Release);
+                                        state_notify.notify_waiters();
 
                                         // Play session start sound
                                         if let Some(player) = &feedback_sink {
@@ -795,6 +809,7 @@ impl RealTimeTranscriber {
                                                 let audio_viz_data = audio_visualization_data.clone();
                                                 let captured_session_id = session_id.clone(); // Capture before spawning
                                                 let recording_for_task = recording.clone();
+                                                let state_notify_for_task = state_notify.clone();
                                                 let audio_capture_for_drain = audio_capture.clone();
                                                 let transcription_stats_for_drain = transcription_stats.clone();
                                                 // Raised before the spawn, so a Start queued right behind
@@ -847,7 +862,8 @@ impl RealTimeTranscriber {
                                                     }
 
                                                     // NOW set recording=false after channel has drained
-                                                    recording_for_task.store(false, Ordering::Relaxed);
+                                                    recording_for_task.store(false, Ordering::Release);
+                                                    state_notify_for_task.notify_waiters();
 
                                                     // Set processing state to transcribing for manual session
                                                     {
@@ -866,11 +882,18 @@ impl RealTimeTranscriber {
                                                     // The audio is only queued. Wait for its transcript, so
                                                     // `Completed` and the sound mean the text is out.
                                                     if transcription_result.is_ok() {
-                                                        let deadline = Instant::now() + MANUAL_TRANSCRIPT_WAIT;
-                                                        while session_ledger_for_task.lock().is_awaiting(&session_id)
-                                                            && Instant::now() < deadline
-                                                        {
-                                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                                        let changed = session_ledger_for_task.lock().notifier();
+                                                        let deadline = tokio::time::Instant::now() + MANUAL_TRANSCRIPT_WAIT;
+                                                        loop {
+                                                            let notified = changed.notified();
+                                                            tokio::pin!(notified);
+                                                            notified.as_mut().enable();
+                                                            if !session_ledger_for_task.lock().is_awaiting(&session_id) {
+                                                                break;
+                                                            }
+                                                            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                                                                break;
+                                                            }
                                                         }
                                                     }
 
@@ -969,7 +992,8 @@ impl RealTimeTranscriber {
                                                 tracing::warn!("Warning: Failed to stop audio recording: {}", e);
                                             }
 
-                                            recording.store(false, Ordering::Relaxed);
+                                            recording.store(false, Ordering::Release);
+                                            state_notify.notify_waiters();
 
                                             // Play session cancel sound
                                             if let Some(player) = &feedback_sink {
@@ -1018,7 +1042,8 @@ impl RealTimeTranscriber {
                                                 tracing::warn!("Warning: Failed to stop audio recording during mode switch: {}", e);
                                             }
 
-                                            recording.store(false, Ordering::Relaxed);
+                                            recording.store(false, Ordering::Release);
+                                            state_notify.notify_waiters();
 
                                             // Clear visualization to show we're now in manual mode
                                             let mut audio_data = audio_visualization_data.write();
@@ -1082,7 +1107,7 @@ impl RealTimeTranscriber {
                                                 tracing::warn!("Warning: Failed to stop audio recording during mode switch: {}", e);
                                             }
 
-                                            Self::start_realtime_capture(&audio_capture, &recording, &backend_status);
+                                            Self::start_realtime_capture(&audio_capture, &recording, &state_notify, &backend_status);
                                         }
                                         // Same mode - no action needed
                                         _ => {}
@@ -1098,9 +1123,8 @@ impl RealTimeTranscriber {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        // Periodic check for running flag
-                        if !running.load(Ordering::Relaxed) {
+                    _ = notified => {
+                        if !running.load(Ordering::Acquire) {
                             break;
                         }
                     }
@@ -1167,21 +1191,15 @@ impl RealTimeTranscriber {
     fn start_recording_monitor(&mut self) {
         let running = self.running.clone();
         let recording = self.recording.clone();
+        let state_notify = self.state_notify.clone();
         let audio_capture = self.audio_capture.clone();
 
-        // We need a way to communicate with the audio capture from the monitoring task
-        // For now, we'll create a simple polling mechanism
         self.recording_monitor_handle = Some(tokio::spawn(async move {
             let mut last_recording_state = false;
-            let mut check_interval = tokio::time::interval(tokio::time::Duration::from_millis(100));
 
-            while running.load(Ordering::Relaxed) {
-                check_interval.tick().await;
+            while running.load(Ordering::Acquire) {
+                let current_recording_state = recording.load(Ordering::Acquire);
 
-                let current_recording_state = recording.load(Ordering::Relaxed);
-
-                // If recording state changed, we need to log it
-                // The actual audio stream management is now handled by the audio capture callback
                 if current_recording_state != last_recording_state {
                     tracing::info!(
                         "Recording state changed: {} -> {}",
@@ -1189,16 +1207,37 @@ impl RealTimeTranscriber {
                         current_recording_state
                     );
                     last_recording_state = current_recording_state;
+                    if current_recording_state {
+                        // Wait one tick so normal startup is not treated as a stall.
+                        let notified = state_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if running.load(Ordering::Acquire) && recording.load(Ordering::Acquire) {
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(100), notified).await;
+                        }
+                    }
                     continue;
                 }
 
                 // Watch for the device dying mid-session (unplug, audio server
-                // restart, suspend). Only once the recording state has been
-                // stable for a tick, so the normal start_recording transition
-                // is never mistaken for a failure.
+                // restart, suspend). While idle, sleep until state changes.
                 if current_recording_state {
                     if let Err(e) = audio_capture.lock().recover_if_stalled() {
                         tracing::error!("Failed to recover audio input: {}", e);
+                    }
+                    let notified = state_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if running.load(Ordering::Acquire) && recording.load(Ordering::Acquire) {
+                        let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
+                    }
+                } else {
+                    let notified = state_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if running.load(Ordering::Acquire) && !recording.load(Ordering::Acquire) {
+                        notified.await;
                     }
                 }
             }
@@ -1219,7 +1258,8 @@ impl RealTimeTranscriber {
             tracing::warn!("Warning: Failed to stop audio recording: {}", e);
         }
 
-        self.recording.store(false, Ordering::Relaxed);
+        self.recording.store(false, Ordering::Release);
+        self.state_notify.notify_waiters();
 
         Ok(())
     }
@@ -1234,7 +1274,8 @@ impl RealTimeTranscriber {
             // Even if resume fails, we proceed since state is now "recording"
         }
 
-        self.recording.store(true, Ordering::Relaxed);
+        self.recording.store(true, Ordering::Release);
+        self.state_notify.notify_waiters();
         Ok(())
     }
 
@@ -1246,8 +1287,9 @@ impl RealTimeTranscriber {
     /// Result indicating success or an error with detailed message
     pub async fn shutdown(&mut self) -> Result<(), anyhow::Error> {
         tracing::info!("Shutting down transcriber...");
-        self.running.store(false, Ordering::Relaxed);
-        self.recording.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::Release);
+        self.recording.store(false, Ordering::Release);
+        self.state_notify.notify_waiters();
 
         // Shutdown backend manager
         if let Some(tx) = self.backend_command_tx.take() {
@@ -1297,6 +1339,7 @@ impl RealTimeTranscriber {
         Self::toggle_capture(
             &self.audio_capture,
             &self.recording,
+            &self.state_notify,
             self.feedback_sink.as_deref(),
             &self.backend_status,
         );
@@ -1305,19 +1348,21 @@ impl RealTimeTranscriber {
     fn toggle_capture(
         audio_capture: &Mutex<AudioCapture>,
         recording: &AtomicBool,
+        state_notify: &tokio::sync::Notify,
         feedback_sink: Option<&dyn FeedbackSink>,
         backend_status: &RwLock<BackendStatus>,
     ) {
-        let was_recording = recording.load(Ordering::Relaxed);
+        let was_recording = recording.load(Ordering::Acquire);
 
         // Stream and flag change in this order so no audio is dropped.
         if was_recording {
             if let Err(e) = audio_capture.lock().stop_recording() {
                 tracing::warn!("Warning: Failed to stop audio recording: {}", e);
             }
-            recording.store(false, Ordering::Relaxed);
+            recording.store(false, Ordering::Release);
+            state_notify.notify_waiters();
         } else {
-            Self::start_realtime_capture(audio_capture, recording, backend_status);
+            Self::start_realtime_capture(audio_capture, recording, state_notify, backend_status);
         }
 
         tracing::info!("Recording toggled: {} -> {}", was_recording, !was_recording);
@@ -1336,6 +1381,7 @@ impl RealTimeTranscriber {
     fn start_realtime_capture(
         audio_capture: &Mutex<AudioCapture>,
         recording: &AtomicBool,
+        state_notify: &tokio::sync::Notify,
         backend_status: &RwLock<BackendStatus>,
     ) {
         let started = audio_capture.lock().start_recording();
@@ -1345,7 +1391,8 @@ impl RealTimeTranscriber {
                 .write()
                 .report_error(format!("Microphone failed: {e}"));
         }
-        recording.store(true, Ordering::Relaxed);
+        recording.store(true, Ordering::Release);
+        state_notify.notify_waiters();
     }
 
     /// Returns the current transcript history
