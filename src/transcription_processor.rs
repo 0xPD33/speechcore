@@ -73,8 +73,11 @@ fn extract_prompt_context(text: &str, max_words: usize) -> String {
 
 /// Shortest audio that remains after a chunk is cut.
 const MIN_CHUNK_SECONDS: f32 = 2.0;
-/// Shortest time between two previews; matches the 320 ms manual part size with margin.
-const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(300);
+/// Shortest time between two previews; stays below the 320 ms part cadence so
+/// inference delay does not skip parts.
+const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(240);
+/// Real post-VAD audio needed in a preview pass before Stop may reuse it.
+const PREVIEW_SETTLE_TAIL_SECONDS: f32 = 0.32;
 /// Lock completed preview speech at a pause once the open window grows past this.
 const PREVIEW_COMMIT_SECONDS: f32 = 8.0;
 /// Audio kept after a preview anchor pause so the newest phrase keeps context.
@@ -83,15 +86,24 @@ const PREVIEW_MIN_TAIL_SECONDS: f32 = 2.0;
 const PREVIEW_MAX_SECONDS: f32 = 16.0;
 /// A pass longer than this ends the previews of the session.
 const PREVIEW_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(2);
-/// With live text, chunks aim for this length, so each preview pass stays short.
-const LIVE_CHUNK_SECONDS: f32 = 20.0;
 /// Shortest pause that a chunk may be cut at.
 const MIN_PAUSE_SECONDS: f32 = 0.3;
-/// Silence added after the last chunk of a session: models such as Parakeet
-/// drop a word that ends right at the end of the audio.
+/// Silence added after a chunk: models such as Parakeet drop a word that ends
+/// right at the end of the audio.
 const TAIL_PAD_SECONDS: f32 = 0.5;
-/// Audio kept after the last speech of a session; the silence after it is dropped.
+/// Audio kept before the first speech of a chunk; earlier silence is dropped.
+const LEAD_KEEP_SECONDS: f32 = 0.5;
+/// Audio kept after the last speech of a chunk; the silence after it is dropped.
 const TAIL_KEEP_SECONDS: f32 = 1.0;
+
+/// Slice start inside `carry` after dropping excess leading silence before speech.
+fn speech_lead_start(speech: Option<&[Range<usize>]>, from: usize, lead_keep: usize) -> usize {
+    speech
+        .and_then(|ranges| ranges.iter().find(|r| r.end > from))
+        .map_or(from, |first| {
+            first.start.saturating_sub(lead_keep).max(from)
+        })
+}
 
 /// The middles of the pauses in `0..len`, from speech ranges sorted by start:
 /// the places to cut a chunk.
@@ -110,6 +122,22 @@ fn pause_points(speech: &[Range<usize>], len: usize, min_pause: usize) -> Vec<us
         points.push(silence_start + pause / 2);
     }
     points
+}
+
+/// Hides a phantom trailing period or comma at the live edge while speech continues.
+fn trim_mid_speech_punct(word: &str) -> &str {
+    let Some(stem) = word.strip_suffix(['.', ',']) else {
+        return word;
+    };
+    if stem.chars().count() >= 2
+        && stem
+            .chars()
+            .all(|c| c.is_alphabetic() || c == '\'' || c == '-')
+    {
+        stem
+    } else {
+        word
+    }
 }
 
 /// Whether two words are the same apart from case and punctuation.
@@ -803,7 +831,22 @@ impl TranscriptionProcessor {
                         .max()
                         .unwrap_or(max_chunk_samples),
                 };
-                let chunk: Vec<f32> = state.carry.drain(..split).collect();
+                let lead_keep = seconds(LEAD_KEEP_SECONDS);
+                let tail_keep = seconds(TAIL_KEEP_SECONDS);
+                let lead =
+                    speech_lead_start(state.carry_speech.as_deref(), 0, lead_keep).min(split);
+                let tail = state
+                    .carry_speech
+                    .as_deref()
+                    .and_then(|speech| {
+                        speech
+                            .iter()
+                            .filter(|r| r.start < split)
+                            .map(|r| r.end.min(split))
+                            .max()
+                    })
+                    .map_or(split, |last_end| (last_end + tail_keep).min(split))
+                    .max(lead);
                 let start = state.drained;
                 state.drained += split;
                 let speech = state
@@ -812,12 +855,18 @@ impl TranscriptionProcessor {
                     .map(|speech| split_speech(speech, split));
                 // Silence makes models write "Thank you." or "[BLANK_AUDIO]".
                 if speech == Some(0) {
+                    state.carry.drain(..split);
                     tracing::info!(
                         "Skipping a silent chunk of {:.1}s",
                         split as f64 / segment.sample_rate as f64
                     );
                     continue;
                 }
+                let pad = seconds(TAIL_PAD_SECONDS);
+                let mut chunk = Vec::with_capacity(tail - lead + pad);
+                chunk.extend_from_slice(&state.carry[lead..tail]);
+                state.carry.drain(..split);
+                chunk.resize(chunk.len() + pad, 0.0);
                 let prompt = state
                     .texts
                     .last()
@@ -842,32 +891,102 @@ impl TranscriptionProcessor {
 
         let mut state = guard.take()?;
         drop(guard);
-        match state.carry_speech.as_deref() {
+        let lead_keep = seconds(LEAD_KEEP_SECONDS);
+        let (lead, keep) = match state.carry_speech.as_deref() {
             Some([]) if !state.carry.is_empty() => {
                 tracing::info!(
                     "Skipping a silent rest of {:.1}s",
                     state.carry.len() as f64 / segment.sample_rate as f64
                 );
                 state.carry.clear();
+                (0, 0)
             }
-            Some([.., last]) => {
-                let keep = last.end + seconds(TAIL_KEEP_SECONDS);
-                state.carry.truncate(keep);
+            Some([first, ..]) => {
+                let last_end = state
+                    .carry_speech
+                    .as_deref()
+                    .and_then(|s| s.last())
+                    .map_or(state.carry.len(), |r| r.end);
+                let lead = first.start.saturating_sub(lead_keep).min(state.carry.len());
+                let keep = (last_end + seconds(TAIL_KEEP_SECONDS))
+                    .min(state.carry.len())
+                    .max(lead);
+                (lead, keep)
             }
-            _ => {}
-        }
-        if !state.carry.is_empty() {
-            let prompt = state
-                .texts
-                .last()
-                .filter(|_| chunking)
-                .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
-            let mut rest = std::mem::take(&mut state.carry);
-            let len = rest.len();
-            rest.resize(len + seconds(TAIL_PAD_SECONDS), 0.0);
-            if let Some(chunk) = transcribe(rest, prompt.as_deref()) {
+            _ => (0, state.carry.len()),
+        };
+        if keep > lead {
+            let reusable_preview = {
+                let current_backend = backend.lock().as_ref().map(|b| b.backend_type());
+                let speech_tail = state.carry_speech.as_deref().and_then(|speech| {
+                    let last = speech.last()?;
+                    let samples = speech_in(speech, &(0..keep));
+                    Some((last.end, samples))
+                });
+                let settle_tail = seconds(PREVIEW_SETTLE_TAIL_SECONDS);
+                let can_reuse = match (&state.preview.last_pass, current_backend, speech_tail) {
+                    (Some(pass), Some(backend_type), Some((last_end, speech_samples))) => {
+                        let greedy_matches = app_config.common_transcription_options.beam_size <= 1
+                            || !backend_uses_beam_size(backend_type);
+                        let tail_settled =
+                            pass.audio_end == keep || pass.audio_end >= last_end + settle_tail;
+                        greedy_matches
+                            && pass.backend_type == backend_type
+                            && pass.language == language
+                            && pass.drained == state.drained
+                            && pass.texts_len == state.texts.len()
+                            && state.preview.anchor == state.drained
+                            && state.preview.open_start == state.drained
+                            && pass.audio_start == lead
+                            && pass.speech_end == Some(state.drained + last_end)
+                            && pass.speech_samples == speech_samples
+                            && tail_settled
+                    }
+                    _ => false,
+                };
+                if can_reuse {
+                    state.preview.last_pass.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(pass) = reusable_preview {
+                let duration = (keep - lead) as f32 / segment.sample_rate as f32;
+                if let Some(mut stats_lock) = stats.try_lock() {
+                    stats_lock.update(duration, pass.inference_secs, 0.0);
+                }
+                if app_config.debug_config.log_stats_enabled {
+                    tracing::info!(
+                        "Reused settled preview for {:.2}s final chunk (preview: {:.2}s, stop: 0.00s)",
+                        duration,
+                        pass.inference_secs
+                    );
+                }
                 let start = state.drained;
-                state.add_chunk(start, len, chunk, segment.sample_rate);
+                state.add_chunk(
+                    start,
+                    keep,
+                    ChunkText {
+                        raw: pass.raw,
+                        text: pass.text,
+                        inference_secs: pass.inference_secs,
+                    },
+                    segment.sample_rate,
+                );
+            } else {
+                let prompt = state
+                    .texts
+                    .last()
+                    .filter(|_| chunking)
+                    .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
+                let pad = seconds(TAIL_PAD_SECONDS);
+                let mut rest = Vec::with_capacity(keep - lead + pad);
+                rest.extend_from_slice(&state.carry[lead..keep]);
+                rest.resize(rest.len() + pad, 0.0);
+                if let Some(chunk) = transcribe(rest, prompt.as_deref()) {
+                    let start = state.drained;
+                    state.add_chunk(start, keep, chunk, segment.sample_rate);
+                }
             }
         }
         let record = state.recording.take().map(|recording| {
@@ -891,14 +1010,6 @@ impl TranscriptionProcessor {
             .chunk_duration_seconds
             .or(caps.as_ref().map(|c| c.chunk_duration))
             .unwrap_or(DEFAULT_CHUNK_SECONDS);
-        // The preview reads the whole next chunk on each pass.
-        let preview = app_config.manual_mode_config.live_preview
-            && !caps.as_ref().is_some_and(|c| c.supports_streaming);
-        let target = if preview {
-            target.min(LIVE_CHUNK_SECONDS)
-        } else {
-            target
-        };
         match caps.and_then(|c| c.max_audio_duration) {
             // The last chunk can grow by MIN_CHUNK_SECONDS and the tail pad,
             // so the target leaves room for both below the backend limit.
@@ -1021,6 +1132,29 @@ struct ManualAssembly {
     recording: Option<Recording>,
 }
 
+/// Whether a backend changes decoding behavior when `beam_size > 1`.
+fn backend_uses_beam_size(backend_type: crate::backend::BackendType) -> bool {
+    matches!(
+        backend_type,
+        crate::backend::BackendType::WhisperCpp | crate::backend::BackendType::CTranslate2
+    )
+}
+
+/// Full output of the last unsplit preview pass, reusable on Stop when unchanged.
+struct PreviewPass {
+    raw: String,
+    text: String,
+    inference_secs: f32,
+    audio_start: usize,
+    audio_end: usize,
+    drained: usize,
+    texts_len: usize,
+    speech_end: Option<usize>,
+    speech_samples: usize,
+    backend_type: crate::backend::BackendType,
+    language: String,
+}
+
 /// Live text of the session while it records.
 #[derive(Default)]
 struct Preview {
@@ -1040,9 +1174,15 @@ struct Preview {
     last_speech_end: Option<usize>,
     /// Speech sample count in the preview window at the previous pass.
     last_speech_samples: usize,
+    /// Carry end index transcribed by the previous preview pass (for tail settling).
+    last_pass_audio_end: Option<usize>,
+    /// Full unsplit output of the last preview pass, for zero-latency Stop reuse.
+    last_pass: Option<PreviewPass>,
     /// Words of the previewed audio that two passes in a row agreed on. They
     /// stay until the chunk that holds them is transcribed.
     stable: Vec<String>,
+    /// Candidate casing/punctuation edits on recent `stable` words awaiting a second pass.
+    pending_edits: Vec<(usize, String)>,
     /// The words after `stable` in the last pass.
     last_rest: Vec<String>,
     /// The last stable and tentative text sent.
@@ -1091,9 +1231,12 @@ impl ManualAssembly {
             self.preview.locked_texts.clear();
             self.preview.open_start = self.drained;
             self.preview.stable.clear();
+            self.preview.pending_edits.clear();
             self.preview.last_rest.clear();
             self.preview.last_speech_end = None;
             self.preview.last_speech_samples = 0;
+            self.preview.last_pass_audio_end = None;
+            self.preview.last_pass = None;
         }
 
         // Force greedy decoding for interim previews; final transcription keeps beam_size.
@@ -1104,6 +1247,7 @@ impl ManualAssembly {
         let anchor_in_carry = self.preview.anchor - self.drained;
         let min_tail = seconds(PREVIEW_MIN_TAIL_SECONDS);
         let commit_trigger = seconds(PREVIEW_COMMIT_SECONDS) + min_tail;
+        let lead_keep = seconds(LEAD_KEEP_SECONDS);
 
         // Lock completed phrases at a VAD pause so the open preview window stays short.
         if len - anchor_in_carry >= commit_trigger {
@@ -1117,9 +1261,11 @@ impl ManualAssembly {
                 if let Some(split) = split {
                     let has_speech = speech_in(speech, &(anchor_in_carry..split)) >= seconds(0.1);
                     let lock_result = if has_speech {
+                        let lock_start =
+                            speech_lead_start(Some(speech), anchor_in_carry, lead_keep).min(split);
                         let pad = seconds(TAIL_PAD_SECONDS);
-                        let mut samples = Vec::with_capacity(split - anchor_in_carry + pad);
-                        samples.extend_from_slice(&self.carry[anchor_in_carry..split]);
+                        let mut samples = Vec::with_capacity(split - lock_start + pad);
+                        samples.extend_from_slice(&self.carry[lock_start..split]);
                         samples.resize(samples.len() + pad, 0.0);
                         let prompt = self
                             .preview
@@ -1150,8 +1296,11 @@ impl ManualAssembly {
                         }
                         self.preview.anchor = self.drained + split;
                         self.preview.open_start = self.preview.anchor;
+                        self.preview.pending_edits.clear();
                         self.preview.last_speech_end = None;
                         self.preview.last_speech_samples = 0;
+                        self.preview.last_pass_audio_end = None;
+                        self.preview.last_pass = None;
                         // Keep remaining stable words in `last_rest` so matching words
                         // in the new tail promote straight back to `stable`.
                         let locked_words: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1168,8 +1317,8 @@ impl ManualAssembly {
         let from = anchor_in_carry.max(len.saturating_sub(seconds(PREVIEW_MAX_SECONDS)));
         let open_start = self.drained + from;
 
-        // Skip re-transcribing the same audio during silent pauses, and promote
-        // lingering tentative words to stable at zero inference cost.
+        // Skip re-transcribing the same audio during silent pauses after one settled
+        // pass, and promote lingering tentative words to stable at zero inference cost.
         if let Some(speech) = self.carry_speech.as_deref() {
             let speech_samples = speech_in(speech, &(from..len));
             let speech_end = speech
@@ -1177,7 +1326,18 @@ impl ManualAssembly {
                 .filter(|r| r.end > from)
                 .map(|r| self.drained + r.end.min(len))
                 .max();
-            if self.preview.next_at.is_some()
+            let settle_tail = seconds(PREVIEW_SETTLE_TAIL_SECONDS);
+            let needs_settle = speech_samples >= seconds(0.1)
+                && speech_end.is_some_and(|end| {
+                    let end_in_carry = end.saturating_sub(self.drained);
+                    let settled_before = self
+                        .preview
+                        .last_pass_audio_end
+                        .is_some_and(|prev_end| prev_end >= end_in_carry + settle_tail);
+                    !settled_before && len >= end_in_carry + settle_tail
+                });
+            if !needs_settle
+                && self.preview.next_at.is_some()
                 && self.preview.open_start == open_start
                 && self.preview.last_texts_len == self.texts.len()
                 && self.preview.last_locked_len == self.preview.locked_texts.len()
@@ -1207,9 +1367,17 @@ impl ManualAssembly {
             .as_deref()
             .is_none_or(|speech| speech_in(speech, &(from..len)) >= seconds(0.1));
         let open = if heard {
+            let preview_start = speech_lead_start(self.carry_speech.as_deref(), from, lead_keep);
+            let preview_end = self
+                .carry_speech
+                .as_deref()
+                .and_then(|speech| speech.last())
+                .map(|last| (last.end + seconds(TAIL_KEEP_SECONDS)).min(len))
+                .unwrap_or(len)
+                .max(preview_start);
             let pad = seconds(TAIL_PAD_SECONDS);
-            let mut samples = Vec::with_capacity(len - from + pad);
-            samples.extend_from_slice(&self.carry[from..]);
+            let mut samples = Vec::with_capacity(preview_end - preview_start + pad);
+            samples.extend_from_slice(&self.carry[preview_start..preview_end]);
             samples.resize(samples.len() + pad, 0.0);
             let prompt = self
                 .preview
@@ -1226,15 +1394,40 @@ impl ManualAssembly {
                 &preview_options,
                 prompt.as_deref(),
             ) {
-                Ok(text) => {
-                    post_processor::post_process_text(text, &app_config.post_process_config)
+                Ok(raw) => {
+                    let inference_secs = pass_started.elapsed().as_secs_f32();
+                    let processed = post_processor::post_process_text(
+                        raw.clone(),
+                        &app_config.post_process_config,
+                    );
+                    self.preview.last_pass_audio_end = Some(preview_end);
+                    if from == 0 && self.preview.anchor == self.drained {
+                        self.preview.last_pass = Some(PreviewPass {
+                            raw,
+                            text: processed.clone(),
+                            inference_secs,
+                            audio_start: preview_start,
+                            audio_end: preview_end,
+                            drained: self.drained,
+                            texts_len: self.texts.len(),
+                            speech_end: self.preview.last_speech_end,
+                            speech_samples: self.preview.last_speech_samples,
+                            backend_type: backend.backend_type(),
+                            language: language.to_string(),
+                        });
+                    } else {
+                        self.preview.last_pass = None;
+                    }
+                    processed
                 }
                 Err(e) => {
                     tracing::debug!("Preview failed: {e}");
+                    self.preview.last_pass = None;
                     String::new()
                 }
             }
         } else {
+            self.preview.last_pass = None;
             String::new()
         };
 
@@ -1242,6 +1435,7 @@ impl ManualAssembly {
         if self.preview.open_start != open_start {
             self.preview.open_start = open_start;
             self.preview.stable.clear();
+            self.preview.pending_edits.clear();
             self.preview.last_rest.clear();
         }
         // The newest words change from pass to pass. A word is shown as stable
@@ -1249,19 +1443,83 @@ impl ManualAssembly {
         let open_words: Vec<&str> = open.split_whitespace().collect();
         let stable_refs: Vec<&str> = self.preview.stable.iter().map(String::as_str).collect();
         let rest_start = suffix_after_words(&open_words, &stable_refs);
+        // Refine casing/punctuation on the recent tail of `stable` only when two
+        // consecutive passes agree on the exact revision, avoiding comma/case flicker.
+        const STABLE_REFINE_WINDOW: usize = 4;
+        let mut next_pending = Vec::new();
+        let mut si = self.preview.stable.len();
+        let mut oi = rest_start;
+        let min_si = self
+            .preview
+            .stable
+            .len()
+            .saturating_sub(STABLE_REFINE_WINDOW);
+        while si > min_si && oi > 0 {
+            si -= 1;
+            oi -= 1;
+            if same_word(&self.preview.stable[si], open_words[oi]) {
+                if self.preview.stable[si] != open_words[oi] {
+                    let confirmed = self
+                        .preview
+                        .pending_edits
+                        .iter()
+                        .any(|(idx, word)| *idx == si && word == open_words[oi]);
+                    if confirmed {
+                        self.preview.stable[si].clear();
+                        self.preview.stable[si].push_str(open_words[oi]);
+                    } else {
+                        next_pending.push((si, open_words[oi].to_string()));
+                    }
+                }
+            } else if rest_start != self.preview.stable.len() {
+                break;
+            }
+        }
+        self.preview.pending_edits = next_pending;
+
         let rest = &open_words[rest_start..];
-        let agreed = rest
+        let exact_agreed = rest
+            .iter()
+            .zip(&self.preview.last_rest)
+            .take_while(|(&a, b)| a == b.as_str())
+            .count();
+        let loose_agreed = rest
             .iter()
             .zip(&self.preview.last_rest)
             .take_while(|(a, b)| same_word(a, b))
             .count();
+        // Require exact spelling near the live edge, but never let a punctuation
+        // wobble stall tentative words more than 3 words behind the frontier.
+        let agreed = exact_agreed.max(loose_agreed.min(rest.len().saturating_sub(3)));
         self.preview
             .stable
             .extend(rest[..agreed].iter().map(|w| (*w).to_string()));
         self.preview.last_rest = rest[agreed..].iter().map(|w| (*w).to_string()).collect();
 
         let text = self.compose_preview_text();
-        let tentative = self.preview.last_rest.join(" ");
+        let settle_tail = seconds(PREVIEW_SETTLE_TAIL_SECONDS);
+        let settled = self.preview.last_speech_end.is_some_and(|end| {
+            let end_in_carry = end.saturating_sub(self.drained);
+            len >= end_in_carry + settle_tail
+        });
+        let tentative = if settled || self.preview.last_rest.is_empty() {
+            self.preview.last_rest.join(" ")
+        } else {
+            let last_idx = self.preview.last_rest.len() - 1;
+            self.preview
+                .last_rest
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    if i == last_idx {
+                        trim_mid_speech_punct(w)
+                    } else {
+                        w.as_str()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
 
         let open_cost = pass_started.elapsed();
         let total_cost = started.elapsed();

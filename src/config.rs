@@ -95,8 +95,8 @@ pub struct ManualModeConfig {
 
     /// Send the session text while it records, as non-final messages that
     /// change at each update (default: false). It costs model time while the
-    /// user speaks, so it suits a fast model on a GPU. Chunks then aim for 20 s,
-    /// and a pass longer than 2 s ends the previews of the session.
+    /// user speaks, so it suits a fast model on a GPU. A pass longer than 2 s
+    /// ends the previews of the session.
     pub live_preview: bool,
 
     /// Seconds of audio that each chunk aims for. `None` uses the value of the
