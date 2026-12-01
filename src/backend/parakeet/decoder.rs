@@ -153,17 +153,24 @@ pub fn greedy_decode_tdt(
         &target_length,
         &initial_state,
     )?;
+    // Cap same-frame emissions on duration == 0 so a degenerate frame cannot loop.
+    const MAX_SYMBOLS_PER_STEP: usize = 10;
     let mut enc_frame_buf = vec![0.0f32; enc_dim];
+    let mut loaded_frame: Option<usize> = None;
+    let mut emitted_on_frame: usize = 0;
 
     let mut step_count = 0;
     while t < num_frames && step_count < max_steps {
         step_count += 1;
 
-        for (dst, &src) in enc_frame_buf
-            .iter_mut()
-            .zip(encoder_output.slice(s![0, .., t]).iter())
-        {
-            *dst = src;
+        if loaded_frame != Some(t) {
+            for (dst, &src) in enc_frame_buf
+                .iter_mut()
+                .zip(encoder_output.slice(s![0, .., t]).iter())
+            {
+                *dst = src;
+            }
+            loaded_frame = Some(t);
         }
 
         let (token, duration) = run_joiner_step(
@@ -176,9 +183,20 @@ pub fn greedy_decode_tdt(
         if token != blank_id {
             tokens.push(token);
             dec_state = run_decoder(&mut decoder_session, token, &target_length, &dec_state)?;
+            if duration == 0 {
+                emitted_on_frame += 1;
+                if emitted_on_frame >= MAX_SYMBOLS_PER_STEP {
+                    t += 1;
+                    emitted_on_frame = 0;
+                }
+            } else {
+                t += duration;
+                emitted_on_frame = 0;
+            }
+        } else {
+            t += duration.max(1);
+            emitted_on_frame = 0;
         }
-
-        t += duration.max(1);
     }
 
     Ok(tokens)

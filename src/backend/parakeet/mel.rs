@@ -10,6 +10,10 @@ const WINDOW_SIZE: usize = 400;
 const HOP_SIZE: usize = 160;
 const N_MELS: usize = 128;
 const PREEMPHASIS: f32 = 0.97;
+/// NeMo FilterbankFeatures additive log guard (2^-24).
+const LOG_ZERO_GUARD: f32 = 5.960_464_5e-8;
+/// NeMo per-feature normalization stability constant.
+const NORM_EPS: f32 = 1e-5;
 
 pub struct MelSpectrogram {
     fft_size: usize,
@@ -100,9 +104,11 @@ fn build_mel_filterbank(
     filterbank
 }
 
+/// Symmetric Hann window matching PyTorch `torch.hann_window(size, periodic=False)`.
 fn build_hann_window(size: usize) -> Vec<f32> {
+    let denom = (size.saturating_sub(1)).max(1) as f32;
     (0..size)
-        .map(|n| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / size as f32).cos()))
+        .map(|n| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / denom).cos()))
         .collect()
 }
 
@@ -132,42 +138,44 @@ impl MelSpectrogram {
     }
 
     pub fn compute(&self, samples: &[f32]) -> ArrayD<f32> {
-        // 1. Preemphasis
-        let mut emphasized = Vec::with_capacity(samples.len());
-        if !samples.is_empty() {
-            emphasized.push(samples[0]);
-            for i in 1..samples.len() {
-                emphasized.push(samples[i] - self.preemphasis * samples[i - 1]);
-            }
-        }
-
-        // 2. Calculate number of frames
-        let num_frames = if emphasized.len() >= self.window_size {
-            (emphasized.len() - self.window_size) / self.hop_size + 1
-        } else {
-            0
-        };
-
-        if num_frames == 0 {
+        if samples.is_empty() {
             return ArrayD::zeros(IxDyn(&[1, self.n_mels, 0]));
         }
+
+        // 1. Preemphasis
+        let mut emphasized = Vec::with_capacity(samples.len());
+        emphasized.push(samples[0]);
+        for i in 1..samples.len() {
+            emphasized.push(samples[i] - self.preemphasis * samples[i - 1]);
+        }
+
+        // 2. Match torch.stft(..., center=True, pad_mode="constant"): n_fft / 2 zeros each side.
+        let pad = self.fft_size / 2;
+        let win_offset = (self.fft_size - self.window_size) / 2;
+        let num_frames = emphasized.len() / self.hop_size + 1;
 
         // 3. Frame, window, FFT, and sparse mel filterbank into flat [n_mels, num_frames]
         let num_fft_bins = self.fft_size / 2 + 1;
         let mut data = vec![0.0f32; self.n_mels * num_frames];
         let mut power = vec![0.0f32; num_fft_bins];
         let mut fft_buffer: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); self.fft_size];
+        let zero = Complex::new(0.0, 0.0);
+        let sig_len = emphasized.len() as isize;
+        let base_shift = win_offset as isize - pad as isize;
 
         for frame_idx in 0..num_frames {
-            let start = frame_idx * self.hop_size;
+            let frame_origin = (frame_idx * self.hop_size) as isize + base_shift;
+            fft_buffer[..win_offset].fill(zero);
+            fft_buffer[win_offset + self.window_size..].fill(zero);
 
-            // Build windowed frame, zero-padded to fft_size
-            for (i, buf) in fft_buffer.iter_mut().enumerate() {
-                *buf = if i < self.window_size {
-                    Complex::new(emphasized[start + i] * self.hann_window[i], 0.0)
+            for i in 0..self.window_size {
+                let src = frame_origin + i as isize;
+                let sample = if src >= 0 && src < sig_len {
+                    emphasized[src as usize]
                 } else {
-                    Complex::new(0.0, 0.0)
+                    0.0
                 };
+                fft_buffer[win_offset + i] = Complex::new(sample * self.hann_window[i], 0.0);
             }
 
             // FFT
@@ -189,12 +197,17 @@ impl MelSpectrogram {
             }
         }
 
-        // 5. Log mel spectrogram and 6. Per-feature normalization per mel bin
+        // 5. Log mel spectrogram with additive guard and 6. NeMo unbiased per-feature normalization
         let inv_frames = 1.0 / num_frames as f32;
+        let var_denom = if num_frames > 1 {
+            (num_frames - 1) as f32
+        } else {
+            1.0
+        };
         for bin in data.chunks_exact_mut(num_frames) {
             let mut sum = 0.0f32;
             for val in bin.iter_mut() {
-                let logged = (*val).max(1e-10).ln();
+                let logged = (*val + LOG_ZERO_GUARD).ln();
                 *val = logged;
                 sum += logged;
             }
@@ -206,8 +219,8 @@ impl MelSpectrogram {
                     diff * diff
                 })
                 .sum::<f32>()
-                * inv_frames;
-            let inv_std = 1.0 / var.sqrt().max(1e-10);
+                / var_denom;
+            let inv_std = 1.0 / (var.sqrt() + NORM_EPS);
             for val in bin.iter_mut() {
                 *val = (*val - mean) * inv_std;
             }
