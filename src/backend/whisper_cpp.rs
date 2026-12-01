@@ -39,6 +39,7 @@ impl WhisperCppBackend {
         // Create context parameters
         let ctx_params = WhisperContextParameters {
             use_gpu: backend_config.gpu_enabled,
+            flash_attn: backend_config.gpu_enabled,
             ..Default::default()
         };
 
@@ -148,16 +149,17 @@ impl WhisperCppBackend {
         // Adaptive segmentation: Use single_segment for short audio (<=30s), multi-segment for longer
         // The Whisper model was trained on 30-second chunks, so longer audio benefits from chunking
         const SEGMENT_THRESHOLD_SECONDS: usize = 30;
-        let audio_duration_secs = samples.len() / sample_rate;
-        let use_single_segment = audio_duration_secs <= SEGMENT_THRESHOLD_SECONDS;
+        let use_single_segment = samples.len() <= SEGMENT_THRESHOLD_SECONDS * sample_rate;
 
         params.set_single_segment(use_single_segment);
-        params.set_no_timestamps(false); // We need timestamps for segment boundaries
+        // Single-segment mode returns one block and does not use timestamps.
+        params.set_no_timestamps(use_single_segment);
 
         if !use_single_segment {
+            let audio_duration_secs = samples.len() as f32 / sample_rate.max(1) as f32;
             tracing::info!(
                 "Using multi-segment transcription for {:.1}s audio (threshold: {}s)",
-                audio_duration_secs as f32,
+                audio_duration_secs,
                 SEGMENT_THRESHOLD_SECONDS
             );
         }

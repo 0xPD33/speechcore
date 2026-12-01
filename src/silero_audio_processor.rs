@@ -1,7 +1,6 @@
-use ndarray::{s, Array, Array2, ArrayBase, ArrayD, Dim, IxDynImpl, OwnedRepr};
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::{DynValue, Tensor, TensorRef};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
@@ -124,8 +123,8 @@ impl From<usize> for SampleRate {
 #[derive(Debug)]
 pub struct SileroVad {
     session: Session,
-    sample_rate: ArrayBase<OwnedRepr<i64>, Dim<[usize; 1]>>,
-    state: ArrayBase<OwnedRepr<f32>, Dim<IxDynImpl>>,
+    sample_rate: Tensor<i64>,
+    state: DynValue,
     config: VadConfig,
     buffer: VecDeque<f32>,
     speeches: Vec<AudioSegment>,
@@ -139,9 +138,8 @@ pub struct SileroVad {
     sample_buffer: Vec<f32>,
     /// The last `CONTEXT_SAMPLES` of the previous frame.
     context: [f32; CONTEXT_SAMPLES],
-    frame_buffer: Array2<f32>,
+    frame_buffer: Vec<f32>,
     sample_rate_f64: f64,
-    _segment_buffer: Vec<f32>,
     frame_counter: usize,
     buffer_check_interval: usize,
     samples_since_trim: usize,
@@ -158,31 +156,29 @@ impl SileroVad {
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(1)? // Single thread for individual operations
             .with_inter_threads(1)? // Single thread for operator parallelism
+            .with_intra_op_spinning(false)?
             .commit_from_file(model_path)?;
 
-        // Initialize model state
-        let state = ArrayD::<f32>::zeros([2, 1, 128].as_slice());
-        let sample_rate_arr = Array::from_shape_vec([1], vec![i64::from(sample_rate)]).unwrap();
-
-        let frame_buffer = Array2::<f32>::zeros((1, CONTEXT_SAMPLES + frame_size));
+        // Initialize model state tensors once for zero-copy reuse across frames
+        let state = Tensor::from_array(([2usize, 1, 128], vec![0.0f32; 2 * 128]))?.into_dyn();
+        let sample_rate_tensor = Tensor::from_array(([1usize], vec![i64::from(sample_rate)]))?;
+        let frame_buffer = vec![0.0f32; CONTEXT_SAMPLES + frame_size];
 
         // Precompute derived values
         let sample_rate_f64 = config.sample_rate as f64;
-        let max_buffer_duration = config.max_buffer_duration;
         let max_segment_count = config.max_segment_count;
 
         let buffer_check_interval = 30; // Check buffer every 30 frames
         let trim_threshold = frame_size * 60; // Check for trim after ~60 frames of data
 
-        // Pre-allocate buffers with capacity
+        // Allocate sample_buffer lazily so manual mode avoids reserving 1.92 MB
         let buffer = VecDeque::with_capacity(frame_size * 2);
         let speeches = Vec::with_capacity(max_segment_count);
-        let sample_buffer = Vec::with_capacity(max_buffer_duration);
-        let segment_buffer = Vec::with_capacity(max_buffer_duration / 2); // Half max_buffer for segments
+        let sample_buffer = Vec::new();
 
         Ok(Self {
             session,
-            sample_rate: sample_rate_arr,
+            sample_rate: sample_rate_tensor,
             state,
             config,
             buffer,
@@ -198,7 +194,6 @@ impl SileroVad {
             context: [0.0; CONTEXT_SAMPLES],
             frame_buffer,
             sample_rate_f64,
-            _segment_buffer: segment_buffer,
             frame_counter: 0,
             buffer_check_interval,
             samples_since_trim: 0,
@@ -208,7 +203,9 @@ impl SileroVad {
 
     /// Reset the model state
     pub fn reset(&mut self) {
-        self.state = ArrayD::<f32>::zeros([2, 1, 128].as_slice());
+        if let Ok(state) = Tensor::from_array(([2usize, 1, 128], vec![0.0f32; 2 * 128])) {
+            self.state = state.into_dyn();
+        }
         self.buffer.clear();
         self.speeches.clear();
         self.current_state = VadState::Silence;
@@ -232,38 +229,27 @@ impl SileroVad {
         // probabilities come out too low.
         let frame_len = audio_frame.len().min(self.config.frame_size);
         let input_len = CONTEXT_SAMPLES + frame_len;
-        for (i, sample) in self
-            .context
-            .iter()
-            .chain(&audio_frame[..frame_len])
-            .enumerate()
-        {
-            self.frame_buffer[[0, i]] = *sample;
-        }
-        for i in 0..CONTEXT_SAMPLES {
-            self.context[i] = self.frame_buffer[[0, input_len - CONTEXT_SAMPLES + i]];
-        }
-        let frame = self.frame_buffer.slice(s![.., ..input_len]);
+        self.frame_buffer[..CONTEXT_SAMPLES].copy_from_slice(&self.context);
+        self.frame_buffer[CONTEXT_SAMPLES..input_len].copy_from_slice(&audio_frame[..frame_len]);
+        self.context
+            .copy_from_slice(&self.frame_buffer[input_len - CONTEXT_SAMPLES..input_len]);
 
-        // Convert ndarrays to ort tensors
-        let frame_tensor = Tensor::from_array(frame.to_owned())?;
-        let state_tensor = Tensor::from_array(std::mem::take(&mut self.state))?;
-        let sample_rate_tensor = Tensor::from_array(self.sample_rate.to_owned())?;
+        let frame_tensor =
+            TensorRef::from_array_view(([1usize, input_len], &self.frame_buffer[..input_len]))?;
 
         // Run inference with NAMED inputs (positional binding proved unreliable
         // here and left Silero returning a frozen ~0 probability on real speech).
-        let res = self.session.run(ort::inputs! {
+        let mut res = self.session.run(ort::inputs! {
             "input" => frame_tensor,
-            "state" => state_tensor,
-            "sr" => sample_rate_tensor,
+            "state" => &self.state,
+            "sr" => &self.sample_rate,
         })?;
 
-        // Update internal state
-        self.state = res["stateN"].try_extract_array()?.to_owned();
-
-        // Extract and return the speech probability
-        let output_tensor = res["output"].try_extract_tensor::<f32>()?;
-        Ok(output_tensor.1[0])
+        let prob = res["output"].try_extract_tensor::<f32>()?.1[0];
+        self.state = res
+            .remove("stateN")
+            .ok_or_else(|| ort::Error::new("Missing Silero VAD stateN output"))?;
+        Ok(prob)
     }
 
     /// Runs one frame through the model and the state machine.

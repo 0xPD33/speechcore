@@ -76,7 +76,7 @@ impl ParakeetBackend {
                 "ca".into(),
             ]),
             supports_streaming: false,
-            gpu_available: self.config.gpu_enabled,
+            gpu_available: cfg!(feature = "ort-cuda") && self.config.gpu_enabled,
         }
     }
 

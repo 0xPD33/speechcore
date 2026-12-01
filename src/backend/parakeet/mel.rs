@@ -18,7 +18,8 @@ pub struct MelSpectrogram {
     n_mels: usize,
     preemphasis: f32,
     hann_window: Vec<f32>,
-    mel_filterbank: Vec<Vec<f32>>, // [n_mels][fft_size/2 + 1]
+    /// Sparse triangular filters stored as `(start_bin, weights)`.
+    mel_filterbank: Vec<(usize, Vec<f32>)>,
     fft: Arc<dyn rustfft::Fft<f32>>,
 }
 
@@ -38,7 +39,11 @@ fn mel_to_hz(mel: f32) -> f32 {
     }
 }
 
-fn build_mel_filterbank(n_mels: usize, fft_size: usize, sample_rate: f32) -> Vec<Vec<f32>> {
+fn build_mel_filterbank(
+    n_mels: usize,
+    fft_size: usize,
+    sample_rate: f32,
+) -> Vec<(usize, Vec<f32>)> {
     let num_fft_bins = fft_size / 2 + 1;
     let f_min = 0.0f32;
     let f_max = sample_rate / 2.0;
@@ -59,27 +64,37 @@ fn build_mel_filterbank(n_mels: usize, fft_size: usize, sample_rate: f32) -> Vec
         .map(|&hz| hz * fft_size as f32 / sample_rate)
         .collect();
 
-    let mut filterbank = vec![vec![0.0f32; num_fft_bins]; n_mels];
+    let mut filterbank = Vec::with_capacity(n_mels);
 
-    for (m, filter) in filterbank.iter_mut().enumerate() {
+    for m in 0..n_mels {
         let f_left = bin_points[m];
         let f_center = bin_points[m + 1];
         let f_right = bin_points[m + 2];
+        // Slaney normalization: normalize each filter to have unit area
+        let enorm = 2.0 / (mel_to_hz(mel_points[m + 2]) - mel_to_hz(mel_points[m]));
 
-        for (k, weight) in filter.iter_mut().enumerate() {
+        let mut start = None;
+        let mut weights = Vec::new();
+        for k in 0..num_fft_bins {
             let k_f = k as f32;
+            let mut weight = 0.0f32;
             if k_f >= f_left && k_f <= f_center && f_center > f_left {
-                *weight = (k_f - f_left) / (f_center - f_left);
+                weight = (k_f - f_left) / (f_center - f_left);
             } else if k_f > f_center && k_f <= f_right && f_right > f_center {
-                *weight = (f_right - k_f) / (f_right - f_center);
+                weight = (f_right - k_f) / (f_right - f_center);
+            }
+            weight *= enorm;
+            if weight > 0.0 {
+                if start.is_none() {
+                    start = Some(k);
+                }
+                weights.push(weight);
+            } else if start.is_some() {
+                break;
             }
         }
 
-        // Slaney normalization: normalize each filter to have unit area
-        let enorm = 2.0 / (mel_to_hz(mel_points[m + 2]) - mel_to_hz(mel_points[m]));
-        for weight in filter.iter_mut() {
-            *weight *= enorm;
-        }
+        filterbank.push((start.unwrap_or(0), weights));
     }
 
     filterbank
@@ -137,11 +152,12 @@ impl MelSpectrogram {
             return ArrayD::zeros(IxDyn(&[1, self.n_mels, 0]));
         }
 
-        // 3. Frame, window, FFT, and mel filterbank
+        // 3. Frame, window, FFT, and sparse mel filterbank into flat [n_mels, num_frames]
         let num_fft_bins = self.fft_size / 2 + 1;
-        let mut mel_spec = vec![vec![0.0f32; num_frames]; self.n_mels];
-
+        let mut data = vec![0.0f32; self.n_mels * num_frames];
+        let mut power = vec![0.0f32; num_fft_bins];
         let mut fft_buffer: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); self.fft_size];
+
         for frame_idx in 0..num_frames {
             let start = frame_idx * self.hop_size;
 
@@ -158,28 +174,31 @@ impl MelSpectrogram {
             self.fft.process(&mut fft_buffer);
 
             // Power spectrum (magnitude squared)
-            let power: Vec<f32> = fft_buffer[..num_fft_bins]
-                .iter()
-                .map(|c| c.norm_sqr())
-                .collect();
+            for (dst, c) in power.iter_mut().zip(&fft_buffer[..num_fft_bins]) {
+                *dst = c.norm_sqr();
+            }
 
-            // Apply mel filterbank
-            for (m, filter) in self.mel_filterbank.iter().enumerate() {
-                let sum: f32 = filter.iter().zip(power.iter()).map(|(w, p)| w * p).sum();
-                mel_spec[m][frame_idx] = sum;
+            // Apply sparse mel filterbank
+            for (m, (start_bin, weights)) in self.mel_filterbank.iter().enumerate() {
+                let sum: f32 = weights
+                    .iter()
+                    .zip(&power[*start_bin..*start_bin + weights.len()])
+                    .map(|(w, p)| w * p)
+                    .sum();
+                data[m * num_frames + frame_idx] = sum;
             }
         }
 
-        // 5. Log mel spectrogram
-        for bin in &mut mel_spec {
+        // 5. Log mel spectrogram and 6. Per-feature normalization per mel bin
+        let inv_frames = 1.0 / num_frames as f32;
+        for bin in data.chunks_exact_mut(num_frames) {
+            let mut sum = 0.0f32;
             for val in bin.iter_mut() {
-                *val = (*val).max(1e-10).ln();
+                let logged = (*val).max(1e-10).ln();
+                *val = logged;
+                sum += logged;
             }
-        }
-
-        // 6. Per-feature normalization (subtract mean, divide by std per mel bin)
-        for bin in &mut mel_spec {
-            let mean = bin.iter().copied().sum::<f32>() / num_frames as f32;
+            let mean = sum * inv_frames;
             let var = bin
                 .iter()
                 .map(|&v| {
@@ -187,19 +206,14 @@ impl MelSpectrogram {
                     diff * diff
                 })
                 .sum::<f32>()
-                / num_frames as f32;
-            let std = var.sqrt().max(1e-10);
+                * inv_frames;
+            let inv_std = 1.0 / var.sqrt().max(1e-10);
             for val in bin.iter_mut() {
-                *val = (*val - mean) / std;
+                *val = (*val - mean) * inv_std;
             }
         }
 
         // 7. Reshape to [1, 128, T]
-        let mut data = Vec::with_capacity(self.n_mels * num_frames);
-        for bin in &mel_spec {
-            data.extend_from_slice(bin);
-        }
-
         ArrayD::from_shape_vec(IxDyn(&[1, self.n_mels, num_frames]), data)
             .expect("mel spectrogram shape mismatch")
     }

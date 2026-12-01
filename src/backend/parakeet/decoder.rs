@@ -1,17 +1,17 @@
 use crate::backend::traits::TranscriptionError;
-use ndarray::{s, ArrayD, IxDyn};
+use ndarray::{s, ArrayD};
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::{DynValue, Tensor, TensorRef};
 use parking_lot::Mutex;
 
-/// Decoder state: the prediction network's RNN hidden states.
+/// Decoder state held as ONNX values so RNN states pass across steps without copies.
 struct DecoderState {
     /// Decoder hidden output [B, 640, 1] (float)
-    output: ArrayD<f32>,
+    output: DynValue,
     /// RNN state: states [2, B, 640] (float)
-    states: ArrayD<f32>,
+    states: DynValue,
     /// RNN state: the concat buffer [2, 1, 640] (float)
-    concat_state: ArrayD<f32>,
+    concat_state: DynValue,
 }
 
 /// Run the prediction network (decoder) with a single token.
@@ -28,55 +28,33 @@ struct DecoderState {
 ///   states: [2, B, 640] (float) — updated RNN state
 ///   162: [2, concat_dim, 640] (float) — updated concat buffer
 fn run_decoder(
-    decoder: &Mutex<Session>,
+    session: &mut Session,
     token_id: u32,
+    target_length: &Tensor<i32>,
     prev_state: &DecoderState,
 ) -> Result<DecoderState, TranscriptionError> {
-    let targets = ndarray::Array2::from_shape_vec((1, 1), vec![token_id as i32])
-        .map_err(|e| TranscriptionError::InferenceError(format!("Shape error: {}", e)))?;
-    let targets_tensor = Tensor::from_array(targets)
+    let target_val = [token_id as i32];
+    let targets_tensor = TensorRef::from_array_view(([1usize, 1], target_val.as_slice()))
         .map_err(|e| TranscriptionError::InferenceError(format!("Tensor error: {}", e)))?;
 
-    let target_length = ndarray::Array1::from(vec![1i32]);
-    let target_length_tensor = Tensor::from_array(target_length)
-        .map_err(|e| TranscriptionError::InferenceError(format!("Tensor error: {}", e)))?;
-
-    let states_tensor = Tensor::from_array(prev_state.states.clone())
-        .map_err(|e| TranscriptionError::InferenceError(format!("States tensor error: {}", e)))?;
-
-    let concat_tensor = Tensor::from_array(prev_state.concat_state.clone())
-        .map_err(|e| TranscriptionError::InferenceError(format!("Concat tensor error: {}", e)))?;
-
-    let mut session = decoder.lock();
-    let outputs = session
+    let mut outputs = session
         .run(ort::inputs! {
             "targets" => targets_tensor,
-            "target_length" => target_length_tensor,
-            "states.1" => states_tensor,
-            "onnx::Slice_3" => concat_tensor
+            "target_length" => target_length,
+            "states.1" => &prev_state.states,
+            "onnx::Slice_3" => &prev_state.concat_state,
         })
         .map_err(|e| TranscriptionError::InferenceError(format!("Decoder failed: {}", e)))?;
 
     let dec_output = outputs
-        .get("outputs")
-        .ok_or_else(|| TranscriptionError::InferenceError("Missing decoder 'outputs'".into()))?
-        .try_extract_array::<f32>()
-        .map(|a| a.to_owned())
-        .map_err(|e| TranscriptionError::InferenceError(format!("Decoder output error: {}", e)))?;
-
+        .remove("outputs")
+        .ok_or_else(|| TranscriptionError::InferenceError("Missing decoder 'outputs'".into()))?;
     let new_states = outputs
-        .get("states")
-        .ok_or_else(|| TranscriptionError::InferenceError("Missing decoder 'states'".into()))?
-        .try_extract_array::<f32>()
-        .map(|a| a.to_owned())
-        .map_err(|e| TranscriptionError::InferenceError(format!("Decoder states error: {}", e)))?;
-
+        .remove("states")
+        .ok_or_else(|| TranscriptionError::InferenceError("Missing decoder 'states'".into()))?;
     let new_concat = outputs
-        .get("162")
-        .ok_or_else(|| TranscriptionError::InferenceError("Missing decoder '162'".into()))?
-        .try_extract_array::<f32>()
-        .map(|a| a.to_owned())
-        .map_err(|e| TranscriptionError::InferenceError(format!("Decoder concat error: {}", e)))?;
+        .remove("162")
+        .ok_or_else(|| TranscriptionError::InferenceError("Missing decoder '162'".into()))?;
 
     Ok(DecoderState {
         output: dec_output,
@@ -85,7 +63,7 @@ fn run_decoder(
     })
 }
 
-/// Run joiner: combines encoder frame + decoder output to produce logits.
+/// Run joiner: combines encoder frame + decoder output and returns `(token_id, duration)`.
 ///
 /// Joiner inputs:
 ///   encoder_outputs: [B, 1024, 1] (float)
@@ -93,34 +71,41 @@ fn run_decoder(
 ///
 /// Joiner outputs:
 ///   outputs: [B, 1, 1, 8198] (float) — vocab_size + num_durations
-fn run_joiner(
-    joiner: &Mutex<Session>,
-    enc_frame: ArrayD<f32>,
-    decoder_out: &ArrayD<f32>,
-) -> Result<Vec<f32>, TranscriptionError> {
-    let enc_tensor = Tensor::from_array(enc_frame).map_err(|e| {
-        TranscriptionError::InferenceError(format!("Encoder frame tensor error: {}", e))
-    })?;
-    let dec_tensor = Tensor::from_array(decoder_out.clone()).map_err(|e| {
-        TranscriptionError::InferenceError(format!("Decoder output tensor error: {}", e))
-    })?;
+fn run_joiner_step(
+    session: &mut Session,
+    enc_frame: &[f32],
+    decoder_out: &DynValue,
+    vocab_size: usize,
+) -> Result<(u32, usize), TranscriptionError> {
+    let enc_tensor = TensorRef::from_array_view(([1usize, enc_frame.len(), 1], enc_frame))
+        .map_err(|e| {
+            TranscriptionError::InferenceError(format!("Encoder frame tensor error: {}", e))
+        })?;
 
-    let mut session = joiner.lock();
     let outputs = session
         .run(ort::inputs! {
             "encoder_outputs" => enc_tensor,
-            "decoder_outputs" => dec_tensor
+            "decoder_outputs" => decoder_out,
         })
         .map_err(|e| TranscriptionError::InferenceError(format!("Joiner failed: {}", e)))?;
 
-    let logits = outputs
+    let (_, logits_flat) = outputs
         .get("outputs")
         .ok_or_else(|| TranscriptionError::InferenceError("Missing joiner 'outputs'".into()))?
-        .try_extract_array::<f32>()
-        .map(|a| a.to_owned())
+        .try_extract_tensor::<f32>()
         .map_err(|e| TranscriptionError::InferenceError(format!("Joiner output error: {}", e)))?;
 
-    Ok(logits.iter().copied().collect())
+    if logits_flat.len() < vocab_size + 5 {
+        return Err(TranscriptionError::InferenceError(format!(
+            "Joiner output too small: {} (expected at least {})",
+            logits_flat.len(),
+            vocab_size + 5
+        )));
+    }
+
+    let token = argmax(&logits_flat[..vocab_size]) as u32;
+    let duration = argmax(&logits_flat[vocab_size..vocab_size + 5]);
+    Ok((token, duration))
 }
 
 pub fn greedy_decode_tdt(
@@ -133,50 +118,64 @@ pub fn greedy_decode_tdt(
     max_steps: usize,
 ) -> Result<Vec<u32>, TranscriptionError> {
     let num_frames = encoded_length;
+    let enc_dim = encoder_output.shape().get(1).copied().unwrap_or(0);
+    if num_frames == 0 || enc_dim == 0 {
+        return Ok(Vec::new());
+    }
+
     let mut tokens: Vec<u32> = Vec::new();
     let mut t: usize = 0;
 
+    let target_length = Tensor::from_array(([1usize], vec![1i32]))
+        .map_err(|e| TranscriptionError::InferenceError(format!("Tensor error: {}", e)))?;
+
     // Initialize decoder state with zeros
     let initial_state = DecoderState {
-        output: ArrayD::zeros(IxDyn(&[1, 640, 1])),
-        states: ArrayD::zeros(IxDyn(&[2, 1, 640])),
-        concat_state: ArrayD::zeros(IxDyn(&[2, 1, 640])),
+        output: Tensor::from_array(([1usize, 640, 1], vec![0.0f32; 640]))
+            .map_err(|e| TranscriptionError::InferenceError(format!("Tensor error: {}", e)))?
+            .into_dyn(),
+        states: Tensor::from_array(([2usize, 1, 640], vec![0.0f32; 2 * 640]))
+            .map_err(|e| TranscriptionError::InferenceError(format!("Tensor error: {}", e)))?
+            .into_dyn(),
+        concat_state: Tensor::from_array(([2usize, 1, 640], vec![0.0f32; 2 * 640]))
+            .map_err(|e| TranscriptionError::InferenceError(format!("Tensor error: {}", e)))?
+            .into_dyn(),
     };
 
+    // Lock both sessions once for the full decode loop.
+    let mut decoder_session = decoder.lock();
+    let mut joiner_session = joiner.lock();
+
     // Run decoder with blank token to get initial state
-    let mut dec_state = run_decoder(decoder, blank_id, &initial_state)?;
+    let mut dec_state = run_decoder(
+        &mut decoder_session,
+        blank_id,
+        &target_length,
+        &initial_state,
+    )?;
+    let mut enc_frame_buf = vec![0.0f32; enc_dim];
 
     let mut step_count = 0;
     while t < num_frames && step_count < max_steps {
         step_count += 1;
 
-        // Extract single encoder frame: [B, 1024, 1]
-        let enc_frame = encoder_output
-            .slice(s![.., .., t..t + 1])
-            .to_owned()
-            .into_dyn();
-
-        // Run joiner to get combined logits
-        let logits_flat = run_joiner(joiner, enc_frame, &dec_state.output)?;
-
-        // Split logits: first vocab_size are token logits, next 5 are duration logits
-        if logits_flat.len() < vocab_size + 5 {
-            return Err(TranscriptionError::InferenceError(format!(
-                "Joiner output too small: {} (expected at least {})",
-                logits_flat.len(),
-                vocab_size + 5
-            )));
+        for (dst, &src) in enc_frame_buf
+            .iter_mut()
+            .zip(encoder_output.slice(s![0, .., t]).iter())
+        {
+            *dst = src;
         }
 
-        let token_logits = &logits_flat[..vocab_size];
-        let duration_logits = &logits_flat[vocab_size..vocab_size + 5];
-
-        let token = argmax(token_logits) as u32;
-        let duration = argmax(duration_logits);
+        let (token, duration) = run_joiner_step(
+            &mut joiner_session,
+            &enc_frame_buf,
+            &dec_state.output,
+            vocab_size,
+        )?;
 
         if token != blank_id {
             tokens.push(token);
-            dec_state = run_decoder(decoder, token, &dec_state)?;
+            dec_state = run_decoder(&mut decoder_session, token, &target_length, &dec_state)?;
         }
 
         t += duration.max(1);

@@ -54,7 +54,7 @@ impl MoonshineBackend {
             supported_languages: None,
             // No incremental stream_* implementation; only Nemotron streams today.
             supports_streaming: false,
-            gpu_available: self.config.gpu_enabled,
+            gpu_available: cfg!(feature = "ort-cuda") && self.config.gpu_enabled,
         }
     }
 

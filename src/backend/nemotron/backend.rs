@@ -63,7 +63,7 @@ impl NemotronBackend {
                     .collect(),
             ),
             supports_streaming: true,
-            gpu_available: self.config.gpu_enabled,
+            gpu_available: cfg!(feature = "ort-cuda") && self.config.gpu_enabled,
         }
     }
 
@@ -143,6 +143,12 @@ impl NemotronBackend {
     // per push, O(n^2) per utterance). Fine for short dictation segments; switch
     // to incremental mel framing if long-form streaming throughput matters.
     fn advance(&self, s: &mut StreamSession, flush: bool) -> Result<String, TranscriptionError> {
+        // Skip full mel computation until another complete 56-frame chunk is ready.
+        let projected_frames = s.samples.len() / super::mel::HOP_SIZE + 1;
+        if !flush && projected_frames / CHUNK_NEW <= s.chunks_done {
+            return Ok(detokenize(&s.tokens, &self.model.vocab));
+        }
+
         let mel = self.model.mel.compute(&s.samples);
         let total = mel.shape()[0];
         if total == 0 {

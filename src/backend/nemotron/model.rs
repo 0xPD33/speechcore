@@ -8,9 +8,9 @@
 use crate::backend::onnx_utils::{load_session, OnnxSessionOptions};
 use crate::backend::traits::TranscriptionError;
 use anyhow::Result;
-use ndarray::{s, Array1, Array2, Array3, ArrayD, IxDyn};
+use ndarray::{s, Array2};
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::{DynValue, Tensor, TensorRef};
 use parking_lot::Mutex;
 use std::path::Path;
 
@@ -36,9 +36,13 @@ impl NemotronModel {
     pub fn load(model_dir: impl AsRef<Path>, options: &OnnxSessionOptions) -> Result<Self> {
         let dir = model_dir.as_ref();
         tracing::info!("Loading Nemotron sessions from: {}", dir.display());
+        let step_options = OnnxSessionOptions {
+            intra_threads: 1,
+            ..options.clone()
+        };
         let encoder = load_session(dir.join("encoder.onnx"), options)?;
-        let decoder = load_session(dir.join("decoder.onnx"), options)?;
-        let joiner = load_session(dir.join("joint.onnx"), options)?;
+        let decoder = load_session(dir.join("decoder.onnx"), &step_options)?;
+        let joiner = load_session(dir.join("joint.onnx"), &step_options)?;
         let vocab = load_vocab(&dir.join("vocab.txt"))?;
         Ok(Self {
             encoder: Mutex::new(encoder),
@@ -94,64 +98,128 @@ impl NemotronModel {
         out_frames: &mut Vec<Vec<f32>>,
     ) -> Result<(), TranscriptionError> {
         let valid_in = PRE_ENCODE_CACHE + new_here;
-        let mut chunk = Array3::<f32>::zeros((1, CHUNK_IN, MEL_BINS));
-        for r in 0..valid_in {
-            let src = start + r;
-            if src < ext.shape()[0] {
-                chunk
-                    .slice_mut(s![0, r, ..])
-                    .assign(&ext.slice(s![src, ..]));
+        let mut chunk = vec![0.0f32; CHUNK_IN * MEL_BINS];
+        let rows = valid_in.min(ext.shape()[0].saturating_sub(start));
+        if let Some(ext_slice) = ext.as_slice() {
+            let src_start = start * MEL_BINS;
+            let count = rows * MEL_BINS;
+            chunk[..count].copy_from_slice(&ext_slice[src_start..src_start + count]);
+        } else {
+            for r in 0..rows {
+                let row_off = r * MEL_BINS;
+                for (dst, &src) in chunk[row_off..row_off + MEL_BINS]
+                    .iter_mut()
+                    .zip(ext.slice(s![start + r, ..]).iter())
+                {
+                    *dst = src;
+                }
             }
         }
 
-        let length = Array1::<i64>::from(vec![valid_in as i64]);
-        let lang = Array1::<i64>::from(vec![lang_id]);
+        let tensors = cache.ensure_tensors()?;
+        let length_val = [valid_in as i64];
+        let lang_val = [lang_id];
 
         let mut session = self.encoder.lock();
-        let outputs = session
+        let mut outputs = session
             .run(ort::inputs! {
-                "audio_signal" => tensor(chunk)?,
-                "length" => tensor(length)?,
-                "cache_last_channel" => tensor(cache.last_channel.clone())?,
-                "cache_last_time" => tensor(cache.last_time.clone())?,
-                "cache_last_channel_len" => tensor(cache.last_channel_len.clone())?,
-                "lang_id" => tensor(lang)?,
+                "audio_signal" => TensorRef::from_array_view(([1usize, CHUNK_IN, MEL_BINS], chunk.as_slice()))
+                    .map_err(|e| TranscriptionError::InferenceError(format!("tensor: {e}")))?,
+                "length" => TensorRef::from_array_view(([1usize], length_val.as_slice()))
+                    .map_err(|e| TranscriptionError::InferenceError(format!("tensor: {e}")))?,
+                "cache_last_channel" => &tensors.last_channel,
+                "cache_last_time" => &tensors.last_time,
+                "cache_last_channel_len" => &tensors.last_channel_len,
+                "lang_id" => TensorRef::from_array_view(([1usize], lang_val.as_slice()))
+                    .map_err(|e| TranscriptionError::InferenceError(format!("tensor: {e}")))?,
             })
             .map_err(|e| TranscriptionError::InferenceError(format!("encoder run: {e}")))?;
 
-        let out = extract_f32(&outputs, "outputs")?; // [1, 7, 1024]
-        let enc_len = outputs
-            .get("encoded_lengths")
-            .ok_or_else(|| TranscriptionError::InferenceError("missing encoded_lengths".into()))?
-            .try_extract_array::<i64>()
-            .map_err(|e| TranscriptionError::InferenceError(format!("enc_len: {e}")))?;
-        let valid_out = enc_len.iter().next().copied().unwrap_or(0) as usize;
+        let valid_out = {
+            let (_, enc_len) = outputs
+                .get("encoded_lengths")
+                .ok_or_else(|| {
+                    TranscriptionError::InferenceError("missing encoded_lengths".into())
+                })?
+                .try_extract_tensor::<i64>()
+                .map_err(|e| TranscriptionError::InferenceError(format!("enc_len: {e}")))?;
+            enc_len.first().copied().unwrap_or(0) as usize
+        };
 
-        for t in 0..valid_out.min(out.shape()[1]) {
-            out_frames.push(out.slice(s![0, t, ..]).to_vec());
+        {
+            let (shape, data) = outputs
+                .get("outputs")
+                .ok_or_else(|| TranscriptionError::InferenceError("missing outputs".into()))?
+                .try_extract_tensor::<f32>()
+                .map_err(|e| TranscriptionError::InferenceError(format!("outputs extract: {e}")))?;
+            let out_t = shape.get(1).copied().unwrap_or(0).max(0) as usize;
+            let out_d = shape.get(2).copied().unwrap_or(0).max(0) as usize;
+            for t in 0..valid_out.min(out_t) {
+                let base = t * out_d;
+                out_frames.push(data[base..base + out_d].to_vec());
+            }
         }
 
-        cache.last_channel = extract_f32(&outputs, "cache_last_channel_next")?;
-        cache.last_time = extract_f32(&outputs, "cache_last_time_next")?;
-        cache.last_channel_len = extract_f32_i64(&outputs, "cache_last_channel_len_next")?;
+        tensors.last_channel = outputs.remove("cache_last_channel_next").ok_or_else(|| {
+            TranscriptionError::InferenceError("missing cache_last_channel_next".into())
+        })?;
+        tensors.last_time = outputs.remove("cache_last_time_next").ok_or_else(|| {
+            TranscriptionError::InferenceError("missing cache_last_time_next".into())
+        })?;
+        tensors.last_channel_len =
+            outputs
+                .remove("cache_last_channel_len_next")
+                .ok_or_else(|| {
+                    TranscriptionError::InferenceError("missing cache_last_channel_len_next".into())
+                })?;
         Ok(())
     }
 }
 
-/// The five-tensor encoder cache threaded across chunks.
+struct CacheTensors {
+    last_channel: DynValue,
+    last_time: DynValue,
+    last_channel_len: DynValue,
+}
+
+/// The encoder cache threaded across chunks as ONNX values without host copies.
 pub struct EncoderCache {
-    last_channel: ArrayD<f32>,
-    last_time: ArrayD<f32>,
-    last_channel_len: Array1<i64>,
+    tensors: Option<CacheTensors>,
 }
 
 impl EncoderCache {
     pub fn new() -> Self {
-        Self {
-            last_channel: ArrayD::zeros(IxDyn(&[1, ENC_LAYERS, LAST_CHANNEL_CACHE, D_MODEL])),
-            last_time: ArrayD::zeros(IxDyn(&[1, ENC_LAYERS, D_MODEL, LAST_TIME_CACHE])),
-            last_channel_len: Array1::zeros(1),
+        Self { tensors: None }
+    }
+
+    fn ensure_tensors(&mut self) -> Result<&mut CacheTensors, TranscriptionError> {
+        if self.tensors.is_none() {
+            let last_channel = Tensor::from_array((
+                [1usize, ENC_LAYERS, LAST_CHANNEL_CACHE, D_MODEL],
+                vec![0.0f32; ENC_LAYERS * LAST_CHANNEL_CACHE * D_MODEL],
+            ))
+            .map_err(|e| {
+                TranscriptionError::InferenceError(format!("init cache_last_channel: {e}"))
+            })?
+            .into_dyn();
+            let last_time = Tensor::from_array((
+                [1usize, ENC_LAYERS, D_MODEL, LAST_TIME_CACHE],
+                vec![0.0f32; ENC_LAYERS * D_MODEL * LAST_TIME_CACHE],
+            ))
+            .map_err(|e| TranscriptionError::InferenceError(format!("init cache_last_time: {e}")))?
+            .into_dyn();
+            let last_channel_len = Tensor::from_array(([1usize], vec![0i64]))
+                .map_err(|e| {
+                    TranscriptionError::InferenceError(format!("init cache_last_channel_len: {e}"))
+                })?
+                .into_dyn();
+            self.tensors = Some(CacheTensors {
+                last_channel,
+                last_time,
+                last_channel_len,
+            });
         }
+        Ok(self.tensors.as_mut().expect("cache tensors initialized"))
     }
 }
 
@@ -159,41 +227,6 @@ impl Default for EncoderCache {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn tensor<
-    T: ort::tensor::PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static,
-    D: ndarray::Dimension + 'static,
->(
-    a: ndarray::Array<T, D>,
-) -> Result<Tensor<T>, TranscriptionError> {
-    Tensor::from_array(a).map_err(|e| TranscriptionError::InferenceError(format!("tensor: {e}")))
-}
-
-fn extract_f32(
-    outputs: &ort::session::SessionOutputs,
-    name: &str,
-) -> Result<ArrayD<f32>, TranscriptionError> {
-    Ok(outputs
-        .get(name)
-        .ok_or_else(|| TranscriptionError::InferenceError(format!("missing {name}")))?
-        .try_extract_array::<f32>()
-        .map_err(|e| TranscriptionError::InferenceError(format!("{name} extract: {e}")))?
-        .to_owned())
-}
-
-fn extract_f32_i64(
-    outputs: &ort::session::SessionOutputs,
-    name: &str,
-) -> Result<Array1<i64>, TranscriptionError> {
-    outputs
-        .get(name)
-        .ok_or_else(|| TranscriptionError::InferenceError(format!("missing {name}")))?
-        .try_extract_array::<i64>()
-        .map_err(|e| TranscriptionError::InferenceError(format!("{name} extract: {e}")))?
-        .to_owned()
-        .into_dimensionality::<ndarray::Ix1>()
-        .map_err(|e| TranscriptionError::InferenceError(format!("{name} dim: {e}")))
 }
 
 fn load_vocab(path: &Path) -> Result<Vec<String>> {

@@ -49,7 +49,8 @@ pub fn load_session(path: impl AsRef<Path>, options: &OnnxSessionOptions) -> Res
     let builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(options.intra_threads)?
-        .with_inter_threads(options.inter_threads)?;
+        .with_inter_threads(options.inter_threads)?
+        .with_intra_op_spinning(false)?;
 
     // Configure execution providers based on preference
     #[cfg(not(feature = "ort-cuda"))]

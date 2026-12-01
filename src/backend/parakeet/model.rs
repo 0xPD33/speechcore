@@ -24,12 +24,17 @@ impl ParakeetModel {
         let joiner_path =
             resolve_model_file(model_dir, "joiner", &["joiner.int8.onnx", "joiner.onnx"])?;
 
+        let step_options = OnnxSessionOptions {
+            intra_threads: 1,
+            ..options.clone()
+        };
+
         tracing::info!("Loading Parakeet encoder from: {}", encoder_path.display());
         let encoder = load_session(&encoder_path, options)?;
         tracing::info!("Loading Parakeet decoder from: {}", decoder_path.display());
-        let decoder = load_session(&decoder_path, options)?;
+        let decoder = load_session(&decoder_path, &step_options)?;
         tracing::info!("Loading Parakeet joiner from: {}", joiner_path.display());
-        let joiner = load_session(&joiner_path, options)?;
+        let joiner = load_session(&joiner_path, &step_options)?;
 
         let mel = MelSpectrogram::new();
 
