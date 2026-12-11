@@ -277,6 +277,9 @@ pub struct CommonTranscriptionOptions {
     pub beam_size: usize,
     /// Beam search patience factor
     pub patience: f32,
+    /// Custom vocabulary words/phrases to bias during decoding (supported by Whisper and Moonshine v2).
+    #[serde(default)]
+    pub vocabulary: Vec<String>,
 }
 
 impl Default for CommonTranscriptionOptions {
@@ -284,6 +287,7 @@ impl Default for CommonTranscriptionOptions {
         Self {
             beam_size: 5,
             patience: 1.0,
+            vocabulary: Vec::new(),
         }
     }
 }
@@ -336,11 +340,22 @@ impl Default for WhisperCppOptions {
 }
 
 /// Moonshine-specific options
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MoonshineOptions {
     /// Whether to use cached decoder (prefill + decode steps) for faster inference
     pub enable_cache: bool,
+    /// Minimum milliseconds between decoder passes during live streaming (Moonshine v2).
+    pub decode_interval_ms: u32,
+}
+
+impl Default for MoonshineOptions {
+    fn default() -> Self {
+        Self {
+            enable_cache: false,
+            decode_interval_ms: 500,
+        }
+    }
 }
 
 /// Parakeet TDT-specific options

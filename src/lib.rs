@@ -38,8 +38,9 @@ pub use audio_capture::AudioCapture;
 pub use audio_processor::AudioProcessor;
 pub use backend::traits::TranscriptionResult;
 pub use backend::{
-    create_backend, BackendCapabilities, BackendConfig, BackendType, QuantizationLevel,
-    TranscriptionBackend, TranscriptionError,
+    available_quantizations, backend_has_gpu_support, create_backend, effective_quantization,
+    supported_quantizations, BackendCapabilities, BackendConfig, BackendType, QuantOption,
+    QuantizationLevel, TranscriptionBackend, TranscriptionError,
 };
 #[cfg(feature = "runtime")]
 pub use backend_manager::{BackendCommand, BackendManager};

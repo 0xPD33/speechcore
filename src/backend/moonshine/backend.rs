@@ -1,21 +1,38 @@
 use crate::backend::moonshine::model::{
     cached_input_shape, MoonshineFlavor, MoonshineLayout, MoonshineModel,
 };
+use crate::backend::moonshine::streaming::{
+    MoonshineStreamingModel, MoonshineStreamingState, VocabBiaser,
+};
 use crate::backend::moonshine::tokenizer::MoonshineTokenizer;
 use crate::backend::onnx_utils::OnnxSessionOptions;
 use crate::backend::{traits::TranscriptionError, BackendCapabilities, BackendConfig};
 use crate::config::{CommonTranscriptionOptions, MoonshineOptions};
 use ndarray::{Array1, Array2, ArrayD, Axis, IxDyn};
 use ort::session::{SessionInputValue, SessionInputs};
-use ort::tensor::TensorElementType;
-use ort::value::{DynValue, Tensor, ValueType};
+use ort::value::{DynValue, Tensor, TensorElementType, ValueType};
+use parking_lot::Mutex;
 use std::cmp::Ordering;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+enum MoonshineImpl {
+    Offline(Box<MoonshineModel>),
+    Streaming(Box<MoonshineStreamingModel>),
+}
+
+struct StreamingSession {
+    state: MoonshineStreamingState,
+    decode_interval: Duration,
+    last_decode_at: Option<Instant>,
+    biaser: Option<VocabBiaser>,
+}
 
 pub struct MoonshineBackend {
-    model: MoonshineModel,
+    inner: MoonshineImpl,
     tokenizer: MoonshineTokenizer,
     config: BackendConfig,
+    stream: Mutex<Option<StreamingSession>>,
 }
 
 impl MoonshineBackend {
@@ -33,28 +50,56 @@ impl MoonshineBackend {
             },
         };
 
-        let model = MoonshineModel::load(&model_path, &session_options).map_err(|e| {
+        let dir = model_path.as_ref();
+        if MoonshineStreamingModel::is_streaming_dir(dir) {
+            let model = MoonshineStreamingModel::load(dir, &session_options).map_err(|e| {
+                TranscriptionError::ModelNotAvailable(format!(
+                    "Moonshine streaming model load failed: {}",
+                    e
+                ))
+            })?;
+            let tokenizer = MoonshineTokenizer::from_dir_with_fallback(
+                dir,
+                Some(model.config.bos_id as u32),
+                Some(model.config.eos_id as u32),
+            )?;
+            return Ok(Self {
+                inner: MoonshineImpl::Streaming(Box::new(model)),
+                tokenizer,
+                config: config.clone(),
+                stream: Mutex::new(None),
+            });
+        }
+
+        let model = MoonshineModel::load(dir, &session_options).map_err(|e| {
             TranscriptionError::ModelNotAvailable(format!("Moonshine model load failed: {}", e))
         })?;
 
-        let tokenizer = MoonshineTokenizer::from_dir(&model_path)?;
+        let tokenizer = MoonshineTokenizer::from_dir(dir)?;
 
         Ok(Self {
-            model,
+            inner: MoonshineImpl::Offline(Box::new(model)),
             tokenizer,
             config: config.clone(),
+            stream: Mutex::new(None),
         })
     }
 
     pub fn capabilities(&self) -> BackendCapabilities {
+        let is_streaming = matches!(self.inner, MoonshineImpl::Streaming(_));
         BackendCapabilities {
-            name: "Moonshine",
-            max_audio_duration: None,
-            chunk_duration: 29.0,
+            name: if is_streaming {
+                "Moonshine Streaming"
+            } else {
+                "Moonshine"
+            },
+            max_audio_duration: if is_streaming { Some(80.0) } else { None },
+            chunk_duration: if is_streaming { 60.0 } else { 29.0 },
             supported_languages: None,
-            // No incremental stream_* implementation; only Nemotron streams today.
-            supports_streaming: false,
-            gpu_available: cfg!(feature = "ort-cuda") && self.config.gpu_enabled,
+            supports_streaming: is_streaming,
+            gpu_available: crate::backend::backend_has_gpu_support(
+                crate::backend::BackendType::Moonshine,
+            ) && self.config.gpu_enabled,
         }
     }
 
@@ -62,12 +107,108 @@ impl MoonshineBackend {
         &self,
         samples: &[f32],
         _language: &str,
-        _common_options: &CommonTranscriptionOptions,
+        common_options: &CommonTranscriptionOptions,
         options: &MoonshineOptions,
         sample_rate: usize,
     ) -> Result<String, TranscriptionError> {
-        let expected_rate = self
-            .model
+        match &self.inner {
+            MoonshineImpl::Streaming(model) => {
+                if sample_rate != 16_000 {
+                    return Err(TranscriptionError::InvalidAudio(format!(
+                        "Moonshine streaming expects 16000Hz audio, got {}Hz",
+                        sample_rate
+                    )));
+                }
+                let mut state = model.new_state();
+                model.push_audio(&mut state, samples, true)?;
+                model.encode(&mut state, true)?;
+                let mut biaser =
+                    VocabBiaser::build(&common_options.vocabulary, |s| self.tokenizer.encode(s));
+                let token_ids = model.decode_full(&mut state, &[], biaser.as_mut())?;
+                self.tokenizer.decode(&token_ids)
+            }
+            MoonshineImpl::Offline(model) => {
+                self.transcribe_offline(model, samples, options, sample_rate)
+            }
+        }
+    }
+
+    pub fn stream_reset(&self) -> Result<(), TranscriptionError> {
+        self.stream_reset_with_options(500, &[])
+    }
+
+    pub fn stream_reset_with_options(
+        &self,
+        decode_interval_ms: u32,
+        vocabulary: &[String],
+    ) -> Result<(), TranscriptionError> {
+        if let MoonshineImpl::Streaming(model) = &self.inner {
+            let biaser = VocabBiaser::build(vocabulary, |s| self.tokenizer.encode(s));
+            *self.stream.lock() = Some(StreamingSession {
+                state: model.new_state(),
+                decode_interval: Duration::from_millis(u64::from(decode_interval_ms)),
+                last_decode_at: None,
+                biaser,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn stream_push(&self, new_samples: &[f32]) -> Result<String, TranscriptionError> {
+        let MoonshineImpl::Streaming(model) = &self.inner else {
+            return Ok(String::new());
+        };
+        let mut guard = self.stream.lock();
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TranscriptionError::InferenceError("stream not started".into()))?;
+        model.push_audio(&mut session.state, new_samples, false)?;
+        let new_frames = model.encode(&mut session.state, false)?;
+        if new_frames == 0 {
+            return self.tokenizer.decode(&session.state.last_tokens);
+        }
+        let due = session
+            .last_decode_at
+            .is_none_or(|t| t.elapsed() >= session.decode_interval);
+        if !due {
+            return self.tokenizer.decode(&session.state.last_tokens);
+        }
+        let draft = session.state.last_tokens.clone();
+        let tokens = model.decode_full(&mut session.state, &draft, session.biaser.as_mut())?;
+        session.last_decode_at = Some(Instant::now());
+        self.tokenizer.decode(&tokens)
+    }
+
+    pub fn stream_finish(&self) -> Result<String, TranscriptionError> {
+        let MoonshineImpl::Streaming(model) = &self.inner else {
+            return Ok(String::new());
+        };
+        let mut guard = self.stream.lock();
+        let text = match guard.as_mut() {
+            Some(session) => {
+                model.push_audio(&mut session.state, &[], true)?;
+                model.encode(&mut session.state, true)?;
+                let draft = session.state.last_tokens.clone();
+                let tokens =
+                    model.decode_full(&mut session.state, &draft, session.biaser.as_mut())?;
+                self.tokenizer.decode(&tokens)?
+            }
+            None => String::new(),
+        };
+        *guard = None;
+        Ok(text)
+    }
+}
+
+impl MoonshineBackend {
+    fn transcribe_offline(
+        &self,
+        model: &MoonshineModel,
+        samples: &[f32],
+        options: &MoonshineOptions,
+        sample_rate: usize,
+    ) -> Result<String, TranscriptionError> {
+        let expected_rate = model
             .preprocessor_config
             .as_ref()
             .map(|config| config.sampling_rate)
@@ -80,25 +221,27 @@ impl MoonshineBackend {
             )));
         }
 
-        let (encoder_inputs, attention_mask) = match self.model.layout {
-            MoonshineLayout::Merged => self.prepare_encoder_inputs(samples)?,
-            MoonshineLayout::Legacy => (self.preprocess(samples)?, None),
+        let (encoder_inputs, attention_mask) = match model.layout {
+            MoonshineLayout::Merged => self.prepare_encoder_inputs(model, samples)?,
+            MoonshineLayout::Legacy => (self.preprocess(model, samples)?, None),
         };
 
-        let max_tokens = self.max_tokens_for_audio(samples.len());
-        let encoder_states = self.encode(encoder_inputs, attention_mask.clone())?;
+        let max_tokens = self.max_tokens_for_audio(model, samples.len());
+        let encoder_states = self.encode(model, encoder_inputs, attention_mask.clone())?;
         let token_ids = if options.enable_cache {
-            self.greedy_decode_cached(&encoder_states, attention_mask, max_tokens)?
+            self.greedy_decode_cached(model, &encoder_states, attention_mask, max_tokens)?
         } else {
-            self.greedy_decode(&encoder_states, attention_mask, max_tokens)?
+            self.greedy_decode(model, &encoder_states, attention_mask, max_tokens)?
         };
         self.tokenizer.decode(&token_ids)
     }
-}
 
-impl MoonshineBackend {
-    fn preprocess(&self, samples: &[f32]) -> Result<ArrayD<f32>, TranscriptionError> {
-        let preprocess = self.model.preprocess.as_ref().ok_or_else(|| {
+    fn preprocess(
+        &self,
+        model: &MoonshineModel,
+        samples: &[f32],
+    ) -> Result<ArrayD<f32>, TranscriptionError> {
+        let preprocess = model.preprocess.as_ref().ok_or_else(|| {
             TranscriptionError::InferenceError("Moonshine preprocess session missing".to_string())
         })?;
         let input = Array2::from_shape_vec((1, samples.len()), samples.to_vec()).map_err(|e| {
@@ -110,11 +253,11 @@ impl MoonshineBackend {
 
         let mut session = preprocess.lock();
         let outputs = session
-            .run(ort::inputs! { self.model.preprocess_input.as_str() => input_tensor })
+            .run(ort::inputs! { model.preprocess_input.as_str() => input_tensor })
             .map_err(|e| TranscriptionError::InferenceError(format!("Preprocess failed: {}", e)))?;
 
         outputs
-            .get(self.model.preprocess_output.as_str())
+            .get(model.preprocess_output.as_str())
             .ok_or_else(|| {
                 TranscriptionError::InferenceError("Missing preprocess output".to_string())
             })?
@@ -127,10 +270,11 @@ impl MoonshineBackend {
 
     fn prepare_encoder_inputs(
         &self,
+        model: &MoonshineModel,
         samples: &[f32],
     ) -> Result<(ArrayD<f32>, Option<ArrayD<i64>>), TranscriptionError> {
         let mut input = samples.to_vec();
-        let config = self.model.preprocessor_config.as_ref();
+        let config = model.preprocessor_config.as_ref();
         if let Some(config) = config {
             if config.do_normalize {
                 let mean = input.iter().copied().sum::<f32>() / input.len().max(1) as f32;
@@ -176,6 +320,7 @@ impl MoonshineBackend {
 
     fn encode(
         &self,
+        model: &MoonshineModel,
         features: ArrayD<f32>,
         attention_mask: Option<ArrayD<i64>>,
     ) -> Result<ArrayD<f32>, TranscriptionError> {
@@ -183,12 +328,12 @@ impl MoonshineBackend {
             TranscriptionError::InferenceError(format!("Failed to build features tensor: {}", e))
         })?;
 
-        let mut session = self.model.encoder.lock();
+        let mut session = model.encoder.lock();
         let mut inputs: Vec<(String, SessionInputValue)> =
-            vec![(self.model.encoder_input.clone(), features_tensor.into())];
+            vec![(model.encoder_input.clone(), features_tensor.into())];
 
         if let (Some(mask), Some(mask_name)) =
-            (attention_mask, self.model.encoder_attention_mask.as_ref())
+            (attention_mask, model.encoder_attention_mask.as_ref())
         {
             let mask_tensor = Tensor::from_array(mask).map_err(|e| {
                 TranscriptionError::InferenceError(format!(
@@ -204,7 +349,7 @@ impl MoonshineBackend {
             .map_err(|e| TranscriptionError::InferenceError(format!("Encoder failed: {}", e)))?;
 
         outputs
-            .get(self.model.encoder_output.as_str())
+            .get(model.encoder_output.as_str())
             .ok_or_else(|| {
                 TranscriptionError::InferenceError("Missing encoder output".to_string())
             })?
@@ -215,6 +360,7 @@ impl MoonshineBackend {
 
     fn greedy_decode(
         &self,
+        model: &MoonshineModel,
         encoder_states: &ArrayD<f32>,
         attention_mask: Option<ArrayD<i64>>,
         max_tokens: usize,
@@ -248,33 +394,30 @@ impl MoonshineBackend {
             })?;
 
             let mut inputs: Vec<(String, SessionInputValue)> = vec![
+                (model.decoder_input_ids.clone(), input_ids_tensor.into()),
                 (
-                    self.model.decoder_input_ids.clone(),
-                    input_ids_tensor.into(),
-                ),
-                (
-                    self.model.decoder_encoder_states.clone(),
+                    model.decoder_encoder_states.clone(),
                     (&encoder_tensor).into(),
                 ),
             ];
             if let (Some(mask), Some(mask_name)) = (
                 encoder_attention_mask.as_ref(),
-                self.model.decoder_encoder_attention_mask.as_ref(),
+                model.decoder_encoder_attention_mask.as_ref(),
             ) {
                 inputs.push((mask_name.clone(), mask.into()));
             }
-            if let Some((name, element_type)) = &self.model.decoder_use_cache_branch {
+            if let Some((name, element_type)) = &model.decoder_use_cache_branch {
                 let value = build_scalar_bool(false, *element_type)?;
                 inputs.push((name.clone(), value.into()));
             }
 
-            let mut session = self.model.decoder.lock();
+            let mut session = model.decoder.lock();
             let outputs = session.run(SessionInputs::from(inputs)).map_err(|e| {
                 TranscriptionError::InferenceError(format!("Decoder failed: {}", e))
             })?;
 
             let logits = outputs
-                .get(self.model.decoder_logits.as_str())
+                .get(model.decoder_logits.as_str())
                 .ok_or_else(|| {
                     TranscriptionError::InferenceError("Missing decoder logits".to_string())
                 })?
@@ -295,42 +438,39 @@ impl MoonshineBackend {
 
     fn greedy_decode_cached(
         &self,
+        model: &MoonshineModel,
         encoder_states: &ArrayD<f32>,
         attention_mask: Option<ArrayD<i64>>,
         max_tokens: usize,
     ) -> Result<Vec<u32>, TranscriptionError> {
-        let decoder_cached = self.model.decoder_cached.as_ref().ok_or_else(|| {
+        let decoder_cached = model.decoder_cached.as_ref().ok_or_else(|| {
             TranscriptionError::BackendNotImplemented(
                 "Moonshine cached decoder not available".to_string(),
             )
         })?;
 
-        let input_ids_name = self
-            .model
-            .decoder_cached_input_ids
-            .as_ref()
-            .ok_or_else(|| {
-                TranscriptionError::InferenceError(
-                    "Moonshine cached decoder missing input_ids".to_string(),
-                )
-            })?;
-        let encoder_states_name = self
-            .model
-            .decoder_cached_encoder_states
-            .as_ref()
-            .ok_or_else(|| {
-                TranscriptionError::InferenceError(
-                    "Moonshine cached decoder missing encoder_hidden_states".to_string(),
-                )
-            })?;
-        let logits_name = self.model.decoder_cached_logits.as_ref().ok_or_else(|| {
+        let input_ids_name = model.decoder_cached_input_ids.as_ref().ok_or_else(|| {
+            TranscriptionError::InferenceError(
+                "Moonshine cached decoder missing input_ids".to_string(),
+            )
+        })?;
+        let encoder_states_name =
+            model
+                .decoder_cached_encoder_states
+                .as_ref()
+                .ok_or_else(|| {
+                    TranscriptionError::InferenceError(
+                        "Moonshine cached decoder missing encoder_hidden_states".to_string(),
+                    )
+                })?;
+        let logits_name = model.decoder_cached_logits.as_ref().ok_or_else(|| {
             TranscriptionError::InferenceError(
                 "Moonshine cached decoder missing logits output".to_string(),
             )
         })?;
 
-        let past_names = &self.model.decoder_cached_past_inputs;
-        let present_names = &self.model.decoder_cached_present_outputs;
+        let past_names = &model.decoder_cached_past_inputs;
+        let present_names = &model.decoder_cached_present_outputs;
 
         if !past_names.is_empty() && past_names.len() != present_names.len() {
             return Err(TranscriptionError::InferenceError(format!(
@@ -375,23 +515,20 @@ impl MoonshineBackend {
 
             if let (Some(mask), Some(mask_name)) = (
                 encoder_attention_mask.as_ref(),
-                self.model.decoder_encoder_attention_mask.as_ref(),
+                model.decoder_encoder_attention_mask.as_ref(),
             ) {
                 inputs.push((mask_name.clone(), mask.into()));
             }
 
-            if let Some((name, element_type)) = &self.model.decoder_use_cache_branch {
+            if let Some((name, element_type)) = &model.decoder_use_cache_branch {
                 let value = build_scalar_bool(true, *element_type)?;
                 inputs.push((name.clone(), value.into()));
             }
 
             if !past_names.is_empty() {
                 if past_cache.is_none() {
-                    past_cache = Some(self.init_past_cache(
-                        decoder_cached,
-                        past_names,
-                        self.model.flavor,
-                    )?);
+                    past_cache =
+                        Some(self.init_past_cache(decoder_cached, past_names, model.flavor)?);
                 }
 
                 if let Some(ref cache_values) = past_cache {
@@ -460,7 +597,7 @@ impl MoonshineBackend {
                     flavor.head_dim as i64,
                 ]
             } else {
-                cached_input_shape(&session.inputs, name).map_err(|e| {
+                cached_input_shape(session.inputs(), name).map_err(|e| {
                     TranscriptionError::InferenceError(format!(
                         "Failed to read cached decoder input shape: {}",
                         e
@@ -469,9 +606,9 @@ impl MoonshineBackend {
             };
 
             let input = session
-                .inputs
+                .inputs()
                 .iter()
-                .find(|input| input.name == *name)
+                .find(|input| input.name() == *name)
                 .ok_or_else(|| {
                     TranscriptionError::InferenceError(format!(
                         "Missing cached decoder input metadata: {}",
@@ -479,7 +616,7 @@ impl MoonshineBackend {
                     ))
                 })?;
 
-            let element_type = match &input.input_type {
+            let element_type = match input.dtype() {
                 ValueType::Tensor { ty, .. } => *ty,
                 _ => {
                     return Err(TranscriptionError::InferenceError(format!(
@@ -532,14 +669,13 @@ impl MoonshineBackend {
         Ok(cache_values)
     }
 
-    fn max_tokens_for_audio(&self, audio_len: usize) -> usize {
-        let rate = self
-            .model
+    fn max_tokens_for_audio(&self, model: &MoonshineModel, audio_len: usize) -> usize {
+        let rate = model
             .preprocessor_config
             .as_ref()
             .map(|config| config.sampling_rate)
             .unwrap_or(16_000) as f32;
-        let token_rate = self.model.flavor.map(|flavor| flavor.token_rate as f32);
+        let token_rate = model.flavor.map(|flavor| flavor.token_rate as f32);
 
         if let Some(token_rate) = token_rate {
             let seconds = (audio_len as f32) / rate;

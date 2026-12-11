@@ -19,7 +19,7 @@ const MAX_SYMBOLS: usize = 10;
 pub struct RnntState {
     h: DynValue,       // [2, 1, 640]
     c: DynValue,       // [2, 1, 640]
-    dec_out: Vec<f32>, // [640] fed as [1, 1, 640] to the joint network
+    dec_out: DynValue, // [1, 1, 640] fed directly to the joint network
 }
 
 impl RnntState {
@@ -37,9 +37,8 @@ impl RnntState {
         ))
         .map_err(|e| TranscriptionError::InferenceError(format!("init c: {e}")))?
         .into_dyn();
-        let mut dec_out = vec![0.0f32; DEC_HIDDEN];
         let mut session = decoder.lock();
-        let (h, c) = run_decoder(&mut session, BLANK, &h, &c, &mut dec_out)?;
+        let (h, c, dec_out) = run_decoder(&mut session, BLANK, &h, &c)?;
         Ok(Self { h, c, dec_out })
     }
 }
@@ -68,15 +67,10 @@ pub fn decode_frames(
             }
             tokens.push(k);
             emitted += 1;
-            let (h, c) = run_decoder(
-                &mut decoder_session,
-                k,
-                &state.h,
-                &state.c,
-                &mut state.dec_out,
-            )?;
+            let (h, c, dec_out) = run_decoder(&mut decoder_session, k, &state.h, &state.c)?;
             state.h = h;
             state.c = c;
+            state.dec_out = dec_out;
         }
     }
     Ok(())
@@ -87,8 +81,7 @@ fn run_decoder(
     token: i64,
     h: &DynValue,
     c: &DynValue,
-    dec_out: &mut Vec<f32>,
-) -> Result<(DynValue, DynValue), TranscriptionError> {
+) -> Result<(DynValue, DynValue, DynValue), TranscriptionError> {
     let target_val = [token];
     let targets = TensorRef::from_array_view(([1usize, 1], target_val.as_slice()))
         .map_err(|e| TranscriptionError::InferenceError(format!("targets tensor: {e}")))?;
@@ -101,41 +94,30 @@ fn run_decoder(
         })
         .map_err(|e| TranscriptionError::InferenceError(format!("decoder run: {e}")))?;
 
-    {
-        let (_, dec_slice) = outputs
-            .get("decoder_output")
-            .ok_or_else(|| TranscriptionError::InferenceError("missing decoder_output".into()))?
-            .try_extract_tensor::<f32>()
-            .map_err(|e| {
-                TranscriptionError::InferenceError(format!("decoder_output extract: {e}"))
-            })?;
-        dec_out.clear();
-        dec_out.extend_from_slice(dec_slice);
-    }
-
+    let dec_out = outputs
+        .remove("decoder_output")
+        .ok_or_else(|| TranscriptionError::InferenceError("missing decoder_output".into()))?;
     let h_out = outputs
         .remove("h_out")
         .ok_or_else(|| TranscriptionError::InferenceError("missing h_out".into()))?;
     let c_out = outputs
         .remove("c_out")
         .ok_or_else(|| TranscriptionError::InferenceError("missing c_out".into()))?;
-    Ok((h_out, c_out))
+    Ok((h_out, c_out, dec_out))
 }
 
 fn run_joiner_argmax(
     session: &mut Session,
     enc_frame: &[f32], // [1024]
-    dec_out: &[f32],   // [640]
+    dec_out: &DynValue,
 ) -> Result<i64, TranscriptionError> {
     let enc = TensorRef::from_array_view(([1usize, 1, D_MODEL], enc_frame))
         .map_err(|e| TranscriptionError::InferenceError(format!("enc frame tensor: {e}")))?;
-    let dec = TensorRef::from_array_view(([1usize, 1, DEC_HIDDEN], dec_out))
-        .map_err(|e| TranscriptionError::InferenceError(format!("dec out tensor: {e}")))?;
 
     let outputs = session
         .run(ort::inputs! {
             "encoder_output" => enc,
-            "decoder_output" => dec,
+            "decoder_output" => dec_out,
         })
         .map_err(|e| TranscriptionError::InferenceError(format!("joiner run: {e}")))?;
 

@@ -85,6 +85,174 @@ impl MelSpectrogram {
         }
         out
     }
+
+    fn compute_frame(&self, get_sample: impl Fn(usize) -> f32, dst: &mut [f32]) {
+        let bins = FFT / 2 + 1;
+        let mut buf = [Complex::new(0.0f32, 0.0); FFT];
+        let mut power = [0.0f32; FFT / 2 + 1];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = Complex::new(get_sample(i) * self.window[i], 0.0);
+        }
+        self.fft.process(&mut buf);
+        for (p, c) in power.iter_mut().zip(&buf[..bins]) {
+            *p = c.norm_sqr();
+        }
+        for (m, (start_bin, weights)) in self.filterbank.iter().enumerate() {
+            let acc: f32 = weights
+                .iter()
+                .zip(&power[*start_bin..*start_bin + weights.len()])
+                .map(|(w, p)| w * p)
+                .sum();
+            dst[m] = (acc + LOG_GUARD).ln();
+        }
+    }
+}
+
+/// Incremental log-mel extractor for streaming utterances (`O(n)` total).
+/// Matches `MelSpectrogram::compute` frame-for-frame while avoiding full-buffer
+/// recomputation on every chunk push.
+pub struct IncrementalMel {
+    dither_state: u32,
+    prev_sample: Option<f32>,
+    emphasized: Vec<f32>,
+    frames: Vec<f32>,
+    num_frames: usize,
+}
+
+impl Default for IncrementalMel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IncrementalMel {
+    pub fn new() -> Self {
+        Self {
+            dither_state: 0x9E37_79B9,
+            prev_sample: None,
+            emphasized: Vec::new(),
+            frames: Vec::new(),
+            num_frames: 0,
+        }
+    }
+
+    pub fn num_frames(&self) -> usize {
+        self.num_frames
+    }
+
+    /// Append new raw samples and compute all newly complete frames (frames whose
+    /// right FFT edge lies inside the buffer without needing end-of-utterance reflection).
+    pub fn push(&mut self, samples: &[f32], mel: &MelSpectrogram) {
+        self.emphasized.reserve(samples.len());
+        for &x in samples {
+            self.dither_state ^= self.dither_state << 13;
+            self.dither_state ^= self.dither_state >> 17;
+            self.dither_state ^= self.dither_state << 5;
+            let u = (self.dither_state as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            let d = x + DITHER * u;
+            let e = match self.prev_sample {
+                Some(prev) => d - PREEMPH * prev,
+                None => d,
+            };
+            self.prev_sample = Some(d);
+            self.emphasized.push(e);
+        }
+
+        let pad = FFT / 2;
+        let n = self.emphasized.len();
+        // Wait until we have enough samples for left reflection (> pad) and each
+        // frame's right edge (t * HOP + pad < n).
+        if n <= pad {
+            return;
+        }
+        let ready_frames = (n - 1 - pad) / HOP + 1;
+        while self.num_frames < ready_frames {
+            let t = self.num_frames;
+            let base = t * HOP;
+            let start = self.frames.len();
+            self.frames.resize(start + N_MELS, 0.0);
+            mel.compute_frame(
+                |i| {
+                    let pos = base + i;
+                    if pos < pad {
+                        self.emphasized[pad - pos]
+                    } else {
+                        self.emphasized[pos - pad]
+                    }
+                },
+                &mut self.frames[start..start + N_MELS],
+            );
+            self.num_frames += 1;
+        }
+    }
+
+    /// Compute the remaining right-reflected tail frames at end-of-utterance.
+    pub fn flush(&mut self, mel: &MelSpectrogram) {
+        let n = self.emphasized.len();
+        if n == 0 {
+            return;
+        }
+        let pad = FFT / 2;
+        let total_frames = n / HOP + 1;
+        if n <= pad {
+            // Short utterance: zero-pad both sides just like `reflect_pad`.
+            while self.num_frames < total_frames {
+                let t = self.num_frames;
+                let base = t * HOP;
+                let start = self.frames.len();
+                self.frames.resize(start + N_MELS, 0.0);
+                mel.compute_frame(
+                    |i| {
+                        let pos = base + i;
+                        if pos < pad || pos >= pad + n {
+                            0.0
+                        } else {
+                            self.emphasized[pos - pad]
+                        }
+                    },
+                    &mut self.frames[start..start + N_MELS],
+                );
+                self.num_frames += 1;
+            }
+            return;
+        }
+        while self.num_frames < total_frames {
+            let t = self.num_frames;
+            let base = t * HOP;
+            let start = self.frames.len();
+            self.frames.resize(start + N_MELS, 0.0);
+            mel.compute_frame(
+                |i| {
+                    let pos = base + i;
+                    if pos < pad {
+                        self.emphasized[pad - pos]
+                    } else if pos < pad + n {
+                        self.emphasized[pos - pad]
+                    } else {
+                        let k = pos - (pad + n);
+                        self.emphasized[n - 2 - k]
+                    }
+                },
+                &mut self.frames[start..start + N_MELS],
+            );
+            self.num_frames += 1;
+        }
+    }
+
+    /// Build `[pre + count, N_MELS]` window starting at `start_frame` with `pre`
+    /// frames of left context (zero-padded before frame 0).
+    pub fn window_with_pre(&self, start_frame: usize, count: usize, pre: usize) -> Array2<f32> {
+        let mut out = Array2::<f32>::zeros((pre + count, N_MELS));
+        for row in 0..(pre + count) {
+            let src_idx = (start_frame + row).checked_sub(pre);
+            if let Some(f) = src_idx.filter(|&f| f < self.num_frames) {
+                let off = f * N_MELS;
+                out.row_mut(row)
+                    .assign(&ndarray::ArrayView1::from(&self.frames[off..off + N_MELS]));
+            }
+        }
+        out
+    }
 }
 
 /// Add low-level dither, matching the model's featurizer (`dither: 1e-5`). NeMo

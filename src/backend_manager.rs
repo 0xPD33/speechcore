@@ -42,6 +42,7 @@ pub(crate) fn backend_display_name(backend: BackendType) -> &'static str {
         BackendType::Moonshine => "Moonshine",
         BackendType::Parakeet => "Parakeet",
         BackendType::Nemotron => "Nemotron",
+        BackendType::Granite => "Granite",
     }
 }
 
@@ -99,9 +100,27 @@ impl BackendManager {
                     model_path,
                 } => (backend_config, model_path),
                 BackendCommand::Reload {
-                    backend_config,
+                    mut backend_config,
                     model_name,
                 } => {
+                    let effective_quant = crate::backend::effective_quantization(
+                        backend_config.backend,
+                        &model_name,
+                        backend_config.quantization_level,
+                        backend_config.gpu_enabled,
+                    );
+                    if effective_quant != backend_config.quantization_level {
+                        tracing::info!(
+                            "BackendManager: clamping quantization {:?} -> {:?} for {} ({}, gpu={})",
+                            backend_config.quantization_level,
+                            effective_quant,
+                            backend_config.backend,
+                            model_name,
+                            backend_config.gpu_enabled
+                        );
+                        backend_config.quantization_level = effective_quant;
+                    }
+
                     let (prev_backend_name, prev_model_name) = {
                         let mut s = status.write();
                         let prev = (s.backend_name.clone(), s.model_name.clone());

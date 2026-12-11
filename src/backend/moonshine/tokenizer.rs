@@ -30,6 +30,14 @@ pub struct MoonshineTokenizer {
 
 impl MoonshineTokenizer {
     pub fn from_dir(model_dir: impl AsRef<Path>) -> Result<Self, TranscriptionError> {
+        Self::from_dir_with_fallback(model_dir, None, None)
+    }
+
+    pub fn from_dir_with_fallback(
+        model_dir: impl AsRef<Path>,
+        fallback_bos: Option<u32>,
+        fallback_eos: Option<u32>,
+    ) -> Result<Self, TranscriptionError> {
         let tokenizer_path = model_dir.as_ref().join(TOKENIZER_FILENAME);
         if !tokenizer_path.exists() {
             return Err(TranscriptionError::ModelNotAvailable(format!(
@@ -45,15 +53,17 @@ impl MoonshineTokenizer {
             ))
         })?;
 
-        let bos_token_id =
-            resolve_special_token(&tokenizer, &BOS_TOKEN_CANDIDATES).ok_or_else(|| {
+        let bos_token_id = resolve_special_token(&tokenizer, &BOS_TOKEN_CANDIDATES)
+            .or(fallback_bos)
+            .ok_or_else(|| {
                 TranscriptionError::ModelNotAvailable(
                     "Moonshine tokenizer missing BOS token".to_string(),
                 )
             })?;
 
-        let eos_token_id =
-            resolve_special_token(&tokenizer, &EOS_TOKEN_CANDIDATES).ok_or_else(|| {
+        let eos_token_id = resolve_special_token(&tokenizer, &EOS_TOKEN_CANDIDATES)
+            .or(fallback_eos)
+            .ok_or_else(|| {
                 TranscriptionError::ModelNotAvailable(
                     "Moonshine tokenizer missing EOS token".to_string(),
                 )
@@ -70,6 +80,13 @@ impl MoonshineTokenizer {
         self.tokenizer
             .decode(ids, true)
             .map_err(|e| TranscriptionError::InferenceError(e.to_string()))
+    }
+
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        self.tokenizer
+            .encode(text, false)
+            .map(|enc| enc.get_ids().to_vec())
+            .unwrap_or_default()
     }
 
     pub fn bos_token_id(&self) -> u32 {

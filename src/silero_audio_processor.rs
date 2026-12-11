@@ -152,7 +152,9 @@ impl SileroVad {
         let frame_size = config.frame_size;
 
         // Create ONNX session with optimized settings and limited threading
-        let session = Session::builder()?
+        let env = crate::backend::onnx_utils::get_ort_environment()
+            .map_err(|e| ort::Error::new(e.to_string()))?;
+        let session = Session::builder(env)?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(1)? // Single thread for individual operations
             .with_inter_threads(1)? // Single thread for operator parallelism

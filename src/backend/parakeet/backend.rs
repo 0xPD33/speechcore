@@ -76,7 +76,9 @@ impl ParakeetBackend {
                 "ca".into(),
             ]),
             supports_streaming: false,
-            gpu_available: cfg!(feature = "ort-cuda") && self.config.gpu_enabled,
+            gpu_available: crate::backend::backend_has_gpu_support(
+                crate::backend::BackendType::Parakeet,
+            ) && self.config.gpu_enabled,
         }
     }
 

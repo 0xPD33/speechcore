@@ -12,6 +12,8 @@
 #[cfg(feature = "backend-ctranslate2")]
 pub mod ctranslate2;
 pub mod factory;
+#[cfg(feature = "backend-granite")]
+pub mod granite;
 #[cfg(feature = "backend-moonshine")]
 pub mod moonshine;
 #[cfg(feature = "backend-nemotron")]
@@ -20,6 +22,7 @@ pub mod nemotron;
     feature = "backend-moonshine",
     feature = "backend-parakeet",
     feature = "backend-nemotron",
+    feature = "backend-granite",
     feature = "vad-silero"
 ))]
 pub mod onnx_utils;
@@ -54,6 +57,10 @@ pub enum BackendType {
     /// NVIDIA Nemotron 3.5 ASR streaming backend
     #[serde(alias = "nemotron")]
     Nemotron,
+
+    /// IBM Granite Speech 5.0 TurboCTC ONNX backend
+    #[serde(alias = "granite")]
+    Granite,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -104,6 +111,7 @@ impl fmt::Display for BackendType {
             BackendType::Moonshine => write!(f, "moonshine"),
             BackendType::Parakeet => write!(f, "parakeet"),
             BackendType::Nemotron => write!(f, "nemotron"),
+            BackendType::Granite => write!(f, "granite"),
         }
     }
 }
@@ -128,6 +136,169 @@ pub enum QuantizationLevel {
     /// - CTranslate2: INT8
     /// - whisper.cpp: q4_0 or q5_0
     Low,
+}
+
+/// A concrete quantization supported by a backend/model pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantOption {
+    pub level: QuantizationLevel,
+    /// Human-readable format name shown in the UI (e.g. "F16", "Q8_0", "INT8").
+    pub label: &'static str,
+    /// Requires an active GPU execution provider; blocked on CPU-only setups.
+    pub gpu_only: bool,
+}
+
+/// Whether this build has a compiled GPU execution provider for `backend`.
+pub fn backend_has_gpu_support(backend: BackendType) -> bool {
+    match backend {
+        BackendType::WhisperCpp => cfg!(any(feature = "whisper-cpp-vulkan", target_os = "macos")),
+        BackendType::CTranslate2 => false,
+        BackendType::Moonshine
+        | BackendType::Parakeet
+        | BackendType::Nemotron
+        | BackendType::Granite => cfg!(any(
+            feature = "ort-cuda",
+            feature = "ort-tensorrt",
+            feature = "ort-coreml",
+            feature = "ort-directml",
+            feature = "ort-rocm"
+        )),
+    }
+}
+
+/// All quantization variants that `backend` + `model` can load.
+pub fn supported_quantizations(backend: BackendType, model: &str) -> &'static [QuantOption] {
+    match backend {
+        BackendType::WhisperCpp => {
+            if model.starts_with("medium") || model.starts_with("large") {
+                &[
+                    QuantOption {
+                        level: QuantizationLevel::High,
+                        label: "F16",
+                        gpu_only: true,
+                    },
+                    QuantOption {
+                        level: QuantizationLevel::Medium,
+                        label: "Q8_0",
+                        gpu_only: false,
+                    },
+                    QuantOption {
+                        level: QuantizationLevel::Low,
+                        label: "Q5_0",
+                        gpu_only: false,
+                    },
+                ]
+            } else {
+                &[
+                    QuantOption {
+                        level: QuantizationLevel::High,
+                        label: "F16",
+                        gpu_only: false,
+                    },
+                    QuantOption {
+                        level: QuantizationLevel::Medium,
+                        label: "Q8_0",
+                        gpu_only: false,
+                    },
+                    QuantOption {
+                        level: QuantizationLevel::Low,
+                        label: "Q5_1",
+                        gpu_only: false,
+                    },
+                ]
+            }
+        }
+        BackendType::CTranslate2 => &[
+            QuantOption {
+                level: QuantizationLevel::High,
+                label: "FP16",
+                gpu_only: true,
+            },
+            QuantOption {
+                level: QuantizationLevel::Medium,
+                label: "INT8_FP16",
+                gpu_only: true,
+            },
+            QuantOption {
+                level: QuantizationLevel::Low,
+                label: "INT8",
+                gpu_only: false,
+            },
+        ],
+        BackendType::Moonshine => {
+            let id = model.strip_prefix("moonshine-").unwrap_or(model);
+            if id.starts_with("streaming-") {
+                &[
+                    QuantOption {
+                        level: QuantizationLevel::High,
+                        label: "FP32",
+                        gpu_only: true,
+                    },
+                    QuantOption {
+                        level: QuantizationLevel::Medium,
+                        label: "INT8",
+                        gpu_only: false,
+                    },
+                ]
+            } else {
+                &[QuantOption {
+                    level: QuantizationLevel::High,
+                    label: "FP32",
+                    gpu_only: false,
+                }]
+            }
+        }
+        BackendType::Parakeet => &[QuantOption {
+            level: QuantizationLevel::Medium,
+            label: "INT8",
+            gpu_only: false,
+        }],
+        BackendType::Nemotron => &[QuantOption {
+            level: QuantizationLevel::Low,
+            label: "INT4",
+            gpu_only: false,
+        }],
+        BackendType::Granite => &[QuantOption {
+            level: QuantizationLevel::Medium,
+            label: "INT8",
+            gpu_only: false,
+        }],
+    }
+}
+
+/// Quantizations allowed for `backend` + `model` given the current GPU state.
+pub fn available_quantizations(
+    backend: BackendType,
+    model: &str,
+    gpu_enabled: bool,
+) -> Vec<QuantOption> {
+    let gpu_ok = gpu_enabled && backend_has_gpu_support(backend);
+    let all = supported_quantizations(backend, model);
+    let allowed: Vec<QuantOption> = all
+        .iter()
+        .copied()
+        .filter(|q| !q.gpu_only || gpu_ok)
+        .collect();
+    if allowed.is_empty() {
+        all.to_vec()
+    } else {
+        allowed
+    }
+}
+
+/// Clamp `requested` to a quantization allowed on the current hardware.
+pub fn effective_quantization(
+    backend: BackendType,
+    model: &str,
+    requested: QuantizationLevel,
+    gpu_enabled: bool,
+) -> QuantizationLevel {
+    let allowed = available_quantizations(backend, model, gpu_enabled);
+    if allowed.iter().any(|q| q.level == requested) {
+        requested
+    } else {
+        allowed.first().map(|q| q.level).unwrap_or(requested)
+    }
 }
 
 /// Backend-agnostic configuration for transcription
@@ -208,6 +379,10 @@ pub enum TranscriptionBackend {
     /// Nemotron 3.5 ASR streaming backend
     #[cfg(feature = "backend-nemotron")]
     Nemotron(Box<nemotron::NemotronBackend>),
+
+    /// IBM Granite Speech 5.0 TurboCTC backend
+    #[cfg(feature = "backend-granite")]
+    Granite(Box<granite::GraniteBackend>),
 }
 
 impl TranscriptionBackend {
@@ -224,12 +399,15 @@ impl TranscriptionBackend {
             TranscriptionBackend::Parakeet(_) => BackendType::Parakeet,
             #[cfg(feature = "backend-nemotron")]
             TranscriptionBackend::Nemotron(_) => BackendType::Nemotron,
+            #[cfg(feature = "backend-granite")]
+            TranscriptionBackend::Granite(_) => BackendType::Granite,
             #[cfg(all(
                 not(feature = "backend-ctranslate2"),
                 not(feature = "backend-whisper-cpp"),
                 not(feature = "backend-moonshine"),
                 not(feature = "backend-parakeet"),
-                not(feature = "backend-nemotron")
+                not(feature = "backend-nemotron"),
+                not(feature = "backend-granite")
             ))]
             _ => unreachable!("no transcription backend variants are enabled"),
         }
@@ -248,12 +426,15 @@ impl TranscriptionBackend {
             TranscriptionBackend::Parakeet(backend) => backend.capabilities(),
             #[cfg(feature = "backend-nemotron")]
             TranscriptionBackend::Nemotron(backend) => backend.capabilities(),
+            #[cfg(feature = "backend-granite")]
+            TranscriptionBackend::Granite(backend) => backend.capabilities(),
             #[cfg(all(
                 not(feature = "backend-ctranslate2"),
                 not(feature = "backend-whisper-cpp"),
                 not(feature = "backend-moonshine"),
                 not(feature = "backend-parakeet"),
-                not(feature = "backend-nemotron")
+                not(feature = "backend-nemotron"),
+                not(feature = "backend-granite")
             ))]
             _ => unreachable!("no transcription backend variants are enabled"),
         }
@@ -265,23 +446,36 @@ impl TranscriptionBackend {
     }
 
     /// Begin a streaming utterance (no-op for non-streaming backends).
+    #[allow(irrefutable_let_patterns)]
     pub fn stream_reset(
         &self,
         language: &str,
-        nemotron_options: &crate::config::NemotronOptions,
+        config: &crate::config::SpeechConfig,
     ) -> Result<(), TranscriptionError> {
         #[cfg(feature = "backend-nemotron")]
         if let TranscriptionBackend::Nemotron(b) = self {
-            return b.stream_reset(language, nemotron_options);
+            return b.stream_reset(language, &config.nemotron_options);
         }
-        let _ = (language, nemotron_options);
+        #[cfg(feature = "backend-moonshine")]
+        if let TranscriptionBackend::Moonshine(b) = self {
+            return b.stream_reset_with_options(
+                config.moonshine_options.decode_interval_ms,
+                &config.common_transcription_options.vocabulary,
+            );
+        }
+        let _ = (language, config);
         Ok(())
     }
 
     /// Feed a streaming audio chunk; returns the cumulative partial transcript.
+    #[allow(irrefutable_let_patterns)]
     pub fn stream_push(&self, samples: &[f32]) -> Result<String, TranscriptionError> {
         #[cfg(feature = "backend-nemotron")]
         if let TranscriptionBackend::Nemotron(b) = self {
+            return b.stream_push(samples);
+        }
+        #[cfg(feature = "backend-moonshine")]
+        if let TranscriptionBackend::Moonshine(b) = self {
             return b.stream_push(samples);
         }
         let _ = samples;
@@ -289,9 +483,14 @@ impl TranscriptionBackend {
     }
 
     /// Finish the streaming utterance, flushing the trailing partial.
+    #[allow(irrefutable_let_patterns)]
     pub fn stream_finish(&self) -> Result<String, TranscriptionError> {
         #[cfg(feature = "backend-nemotron")]
         if let TranscriptionBackend::Nemotron(b) = self {
+            return b.stream_finish();
+        }
+        #[cfg(feature = "backend-moonshine")]
+        if let TranscriptionBackend::Moonshine(b) = self {
             return b.stream_finish();
         }
         Ok(String::new())

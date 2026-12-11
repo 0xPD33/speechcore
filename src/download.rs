@@ -33,6 +33,24 @@ const MOONSHINE_REQUIRED_FILES: [&str; 4] = [
     "tokenizer.json",
     "preprocessor_config.json",
 ];
+const MOONSHINE_STREAMING_INT8_FILES: [&str; 7] = [
+    "frontend.onnx",
+    "encoder_int8.onnx",
+    "adapter_int8.onnx",
+    "cross_kv_int8.onnx",
+    "decoder_kv_int8.onnx",
+    "streaming_config.json",
+    "tokenizer.json",
+];
+const MOONSHINE_STREAMING_FP32_FILES: [&str; 7] = [
+    "frontend.onnx",
+    "encoder.onnx",
+    "adapter.onnx",
+    "cross_kv.onnx",
+    "decoder_kv.onnx",
+    "streaming_config.json",
+    "tokenizer.json",
+];
 
 fn ensure_backend_available(_backend_type: BackendType) -> Result<()> {
     #[cfg(not(feature = "backend-ctranslate2"))]
@@ -57,6 +75,11 @@ fn ensure_backend_available(_backend_type: BackendType) -> Result<()> {
     #[cfg(not(feature = "backend-nemotron"))]
     if matches!(_backend_type, BackendType::Nemotron) {
         anyhow::bail!("Nemotron backend is disabled; enable speechcore feature `backend-nemotron`");
+    }
+
+    #[cfg(not(feature = "backend-granite"))]
+    if matches!(_backend_type, BackendType::Granite) {
+        anyhow::bail!("Granite backend is disabled; enable speechcore feature `backend-granite`");
     }
 
     #[cfg(not(feature = "backend-whisper-cpp"))]
@@ -167,13 +190,26 @@ fn is_model_complete(model_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn is_moonshine_model_complete(model_dir: &Path) -> Result<bool> {
-    for file in MOONSHINE_REQUIRED_FILES.iter() {
+fn is_moonshine_model_complete(model_dir: &Path, streaming: bool, fp32: bool) -> Result<bool> {
+    let files: &[&str] = if streaming {
+        if fp32 {
+            &MOONSHINE_STREAMING_FP32_FILES
+        } else {
+            &MOONSHINE_STREAMING_INT8_FILES
+        }
+    } else {
+        &MOONSHINE_REQUIRED_FILES
+    };
+    for file in files {
         if !model_dir.join(file).exists() {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn is_moonshine_streaming_id(model_id: &str) -> bool {
+    model_id.starts_with("streaming-")
 }
 
 fn moonshine_model_id(model_name: &str) -> String {
@@ -184,8 +220,12 @@ fn moonshine_model_id(model_name: &str) -> String {
         .to_string()
 }
 
-fn moonshine_model_dir(models_dir: &Path, model_id: &str) -> PathBuf {
-    models_dir.join(format!("moonshine-{}-onnx", model_id))
+fn moonshine_model_dir(models_dir: &Path, model_id: &str, streaming_fp32: bool) -> PathBuf {
+    if streaming_fp32 {
+        models_dir.join(format!("moonshine-{}-fp32-onnx", model_id))
+    } else {
+        models_dir.join(format!("moonshine-{}-onnx", model_id))
+    }
 }
 
 /// Checks if Silero model file exists and is valid
@@ -311,72 +351,144 @@ pub async fn download_file(url: &str, output_path: &Path) -> Result<()> {
     download_file_with_progress(url, output_path, None).await
 }
 
-/// Download a file from a URL with an optional progress callback (0.0 to 1.0)
+/// Download a file from a URL with an optional progress callback (0.0 to 1.0).
+/// Automatically retries transient errors and resumes partial `.downloading` files
+/// via HTTP `Range` requests when supported by the server.
 pub async fn download_file_with_progress(
     url: &str,
     output_path: &Path,
     on_progress: Option<&(dyn Fn(f64) + Send + Sync)>,
 ) -> Result<()> {
+    const MAX_ATTEMPTS: usize = 4;
+
     tracing::info!("Downloading file from: {}", url);
 
-    // Create parent directories if they don't exist
     if let Some(parent) = output_path.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent)?;
         }
     }
 
-    // Create a temporary file to download to
     let temp_path = output_path.with_extension("downloading");
+    let client = download_client()?;
 
-    // Perform the download
-    let response = download_client()?
-        .get(url)
-        .send()
-        .await
-        .context(format!("Failed to download file from {}", url))?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let existing_bytes = fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
+        let mut req = client.get(url);
+        if existing_bytes > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={existing_bytes}-"));
+        }
 
-    if !response.status().is_success() {
-        return Err(anyhow::anyhow!(
-            "Failed to download file, status: {}",
-            response.status()
-        ));
-    }
+        let response = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = anyhow::Error::from(e).context(format!(
+                    "Failed to download file from {url} (attempt {attempt})"
+                ));
+                tracing::warn!("{err:#}");
+                last_err = Some(err);
+                if attempt < MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;
+                }
+                continue;
+            }
+        };
 
-    let total_size = response.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(&temp_path)
-        .await
-        .context(format!("Failed to create file at {:?}", temp_path))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            let _ = fs::remove_file(&temp_path);
+            continue;
+        }
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "Failed to download file from {url}, status: {status}"
+            ));
+        }
 
-    let mut stream = response.bytes_stream();
-    let mut downloaded: u64 = 0;
+        let resuming = existing_bytes > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let content_len = response.content_length().unwrap_or(0);
+        let (mut downloaded, total_size) = if resuming {
+            (
+                existing_bytes,
+                if content_len > 0 {
+                    existing_bytes + content_len
+                } else {
+                    0
+                },
+            )
+        } else {
+            (0, content_len)
+        };
 
-    use futures_util::StreamExt;
-    while let Some(item) = stream.next().await {
-        let chunk = item.context("Error while downloading file")?;
-        file.write_all(&chunk).await?;
+        let mut file = if resuming {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&temp_path)
+                .await
+                .context(format!("Failed to open partial file at {:?}", temp_path))?
+        } else {
+            tokio::fs::File::create(&temp_path)
+                .await
+                .context(format!("Failed to create file at {:?}", temp_path))?
+        };
 
-        downloaded += chunk.len() as u64;
-        if total_size > 0 {
-            let progress = (downloaded as f64 / total_size as f64) * 100.0;
-            if let Some(cb) = &on_progress {
-                cb(progress / 100.0);
+        let mut stream = response.bytes_stream();
+        use futures_util::StreamExt;
+        let mut stream_err: Option<anyhow::Error> = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    file.write_all(&chunk).await?;
+                    downloaded += chunk.len() as u64;
+                    if total_size > 0 {
+                        if let Some(cb) = &on_progress {
+                            cb((downloaded as f64 / total_size as f64).min(1.0));
+                        }
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(anyhow::Error::from(e).context(format!(
+                        "Error while downloading file (attempt {attempt}, got {downloaded} bytes)"
+                    )));
+                    break;
+                }
             }
         }
+
+        let _ = file.flush().await;
+        drop(file);
+
+        if let Some(err) = stream_err {
+            tracing::warn!("{err:#}");
+            last_err = Some(err);
+            if attempt < MAX_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;
+            }
+            continue;
+        }
+
+        if total_size > 0 && downloaded < total_size {
+            let err = anyhow::anyhow!(
+                "Truncated download from {url}: got {downloaded} of {total_size} bytes (attempt {attempt})"
+            );
+            tracing::warn!("{err}");
+            last_err = Some(err);
+            if attempt < MAX_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;
+            }
+            continue;
+        }
+
+        tracing::info!(downloaded, total_size, "Download complete");
+        fs::rename(&temp_path, output_path).context(format!(
+            "Failed to rename downloaded file from {:?} to {:?}",
+            temp_path, output_path
+        ))?;
+        return Ok(());
     }
 
-    tracing::info!(downloaded, total_size, "Download complete");
-
-    // Close the file before renaming
-    drop(file);
-
-    // Move the downloaded file to the final location
-    fs::rename(&temp_path, output_path).context(format!(
-        "Failed to rename downloaded file from {:?} to {:?}",
-        temp_path, output_path
-    ))?;
-
-    Ok(())
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Download failed for {url}")))
 }
 
 pub async fn download_file_optional(url: &str, output_path: &Path) -> Result<bool> {
@@ -589,6 +701,7 @@ fn normalize_model_name(model_name: &str, backend_type: crate::backend::BackendT
         }
         crate::backend::BackendType::Moonshine => model_name.to_string(),
         crate::backend::BackendType::Nemotron => model_name.to_string(),
+        crate::backend::BackendType::Granite => model_name.to_string(),
     }
 }
 
@@ -641,9 +754,10 @@ pub async fn init_all_models(
         }
         crate::backend::BackendType::Moonshine => {
             let model_id = moonshine_model_id(&normalized_model);
-            init_moonshine_model(&model_id).await?
+            init_moonshine_model(&model_id, quantization).await?
         }
         crate::backend::BackendType::Nemotron => init_nemotron_model_with_progress(None).await?,
+        crate::backend::BackendType::Granite => init_granite_model_with_progress(None).await?,
     };
 
     Ok((transcription_model_path, silero_model_path))
@@ -682,7 +796,7 @@ pub async fn resolve_model_path_with_progress(
         }
         crate::backend::BackendType::Moonshine => {
             let model_id = moonshine_model_id(&normalized);
-            init_moonshine_model_with_progress(&model_id, on_progress).await
+            init_moonshine_model_with_progress(&model_id, quantization, on_progress).await
         }
         crate::backend::BackendType::Parakeet => {
             init_parakeet_model_with_progress(&normalized, on_progress).await
@@ -690,27 +804,49 @@ pub async fn resolve_model_path_with_progress(
         crate::backend::BackendType::Nemotron => {
             init_nemotron_model_with_progress(on_progress).await
         }
+        crate::backend::BackendType::Granite => init_granite_model_with_progress(on_progress).await,
     }
 }
 
-async fn init_moonshine_model(model_id: &str) -> Result<PathBuf> {
-    init_moonshine_model_with_progress(model_id, None).await
+async fn init_moonshine_model(model_id: &str, quantization: &QuantizationLevel) -> Result<PathBuf> {
+    init_moonshine_model_with_progress(model_id, quantization, None).await
 }
 
 async fn init_moonshine_model_with_progress(
     model_id: &str,
+    quantization: &QuantizationLevel,
     on_progress: Option<&(dyn Fn(f64) + Send + Sync)>,
 ) -> Result<PathBuf> {
     let models_dir = get_models_dir()?;
-    let model_dir = moonshine_model_dir(&models_dir, model_id);
+    let streaming = is_moonshine_streaming_id(model_id);
+    let streaming_fp32 = streaming && matches!(quantization, QuantizationLevel::High);
+    let model_dir = moonshine_model_dir(&models_dir, model_id, streaming_fp32);
 
-    if model_dir.exists() && is_moonshine_model_complete(&model_dir)? {
+    if model_dir.exists() && is_moonshine_model_complete(&model_dir, streaming, streaming_fp32)? {
         tracing::info!("Moonshine model already exists at: {:?}", model_dir);
         return Ok(model_dir);
     }
 
     if !model_dir.exists() {
         fs::create_dir_all(&model_dir)?;
+    }
+
+    if streaming {
+        let repo = format!("Masterx/moonshine-{}-ONNX", model_id);
+        let files = if streaming_fp32 {
+            &MOONSHINE_STREAMING_FP32_FILES
+        } else {
+            &MOONSHINE_STREAMING_INT8_FILES
+        };
+        for file in files.iter() {
+            let output_path = model_dir.join(file);
+            if output_path.exists() {
+                continue;
+            }
+            let url = format!("https://huggingface.co/{}/resolve/main/{}", repo, file);
+            download_file_with_progress(&url, &output_path, on_progress).await?;
+        }
+        return Ok(model_dir);
     }
 
     // ONNX model files from the monorepo: onnx/merged/{model_id}/float/
@@ -836,6 +972,46 @@ async fn init_nemotron_model_with_progress(
         let url = format!(
             "https://huggingface.co/{}/resolve/main/{}",
             NEMOTRON_HF_REPO, file
+        );
+        download_file_with_progress(&url, &output_path, on_progress).await?;
+    }
+
+    Ok(model_dir)
+}
+
+const GRANITE_HF_REPO: &str = "Nicolassuez/granite-speech-5.0-470m-turboctc-onnx";
+const GRANITE_DIR_NAME: &str = "granite-speech-5.0-470m-turboctc-int8";
+const GRANITE_MODEL_FILES: [&str; 2] = ["model.int8.onnx", "tokenizer.json"];
+
+fn is_granite_model_complete(model_dir: &Path) -> bool {
+    GRANITE_MODEL_FILES
+        .iter()
+        .all(|file| model_dir.join(file).exists())
+}
+
+async fn init_granite_model_with_progress(
+    on_progress: Option<&(dyn Fn(f64) + Send + Sync)>,
+) -> Result<PathBuf> {
+    let models_dir = get_models_dir()?;
+    let model_dir = models_dir.join(GRANITE_DIR_NAME);
+
+    if model_dir.exists() && is_granite_model_complete(&model_dir) {
+        tracing::info!("Granite model already exists at: {:?}", model_dir);
+        return Ok(model_dir);
+    }
+
+    if !model_dir.exists() {
+        fs::create_dir_all(&model_dir)?;
+    }
+
+    for file in GRANITE_MODEL_FILES.iter() {
+        let output_path = model_dir.join(file);
+        if output_path.exists() {
+            continue;
+        }
+        let url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            GRANITE_HF_REPO, file
         );
         download_file_with_progress(&url, &output_path, on_progress).await?;
     }

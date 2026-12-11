@@ -320,7 +320,9 @@ impl TranscriptionProcessor {
             not(feature = "backend-ctranslate2"),
             not(feature = "backend-whisper-cpp"),
             not(feature = "backend-moonshine"),
-            not(feature = "backend-parakeet")
+            not(feature = "backend-parakeet"),
+            not(feature = "backend-nemotron"),
+            not(feature = "backend-granite")
         ))]
         {
             let _ = backend_ref;
@@ -339,7 +341,9 @@ impl TranscriptionProcessor {
             feature = "backend-ctranslate2",
             feature = "backend-whisper-cpp",
             feature = "backend-moonshine",
-            feature = "backend-parakeet"
+            feature = "backend-parakeet",
+            feature = "backend-nemotron",
+            feature = "backend-granite"
         ))]
         {
             let inference_start = Instant::now();
@@ -559,9 +563,9 @@ impl TranscriptionProcessor {
                         active = b.supports_streaming();
                         if active {
                             let lang = language.read().clone();
-                            let opts = app_config.nemotron_options.clone();
+                            let cfg = app_config.clone();
                             let _ =
-                                tokio::task::spawn_blocking(move || b.stream_reset(&lang, &opts))
+                                tokio::task::spawn_blocking(move || b.stream_reset(&lang, &cfg))
                                     .await;
                         }
                     }
@@ -1030,7 +1034,8 @@ const DEFAULT_CHUNK_SECONDS: f32 = 29.0;
         feature = "backend-whisper-cpp",
         feature = "backend-moonshine",
         feature = "backend-parakeet",
-        feature = "backend-nemotron"
+        feature = "backend-nemotron",
+        feature = "backend-granite"
     )),
     allow(unused_variables)
 )]
@@ -1043,6 +1048,7 @@ fn run_backend(
     common_options: &crate::config::CommonTranscriptionOptions,
     initial_prompt: Option<&str>,
 ) -> Result<String, crate::backend::TranscriptionError> {
+    let _ = (app_config, initial_prompt);
     #[cfg(feature = "backend-whisper-cpp")]
     let whisper_cpp_options = {
         let mut options = app_config.whisper_cpp_options.clone();
@@ -1103,12 +1109,17 @@ fn run_backend(
                 &app_config.nemotron_options,
                 sample_rate,
             ),
+        #[cfg(feature = "backend-granite")]
+        crate::backend::TranscriptionBackend::Granite(granite_backend) => {
+            granite_backend.transcribe(samples, language, common_options, sample_rate)
+        }
         #[cfg(not(any(
             feature = "backend-ctranslate2",
             feature = "backend-whisper-cpp",
             feature = "backend-moonshine",
             feature = "backend-parakeet",
-            feature = "backend-nemotron"
+            feature = "backend-nemotron",
+            feature = "backend-granite"
         )))]
         _ => unreachable!("no transcription backend variants are enabled"),
     }

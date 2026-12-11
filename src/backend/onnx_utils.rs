@@ -1,11 +1,12 @@
 use anyhow::Result;
 use ndarray::{ArrayD, IxDyn};
+use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::Path;
 use std::sync::OnceLock;
 
-static ORT_ENV_INITIALIZED: OnceLock<anyhow::Result<()>> = OnceLock::new();
+static ORT_ENV: OnceLock<anyhow::Result<Environment>> = OnceLock::new();
 
 /// Execution provider preference for ONNX sessions
 #[derive(Debug, Clone, Default)]
@@ -35,39 +36,63 @@ impl Default for OnnxSessionOptions {
 }
 
 pub fn init_ort_environment() -> Result<()> {
-    let init_result =
-        ORT_ENV_INITIALIZED.get_or_init(|| ort::init().commit().map(|_| ()).map_err(|e| e.into()));
+    get_ort_environment().map(|_| ())
+}
+
+pub fn get_ort_environment() -> Result<&'static Environment> {
+    let init_result = ORT_ENV.get_or_init(|| ort::init().build().map_err(|e| e.into()));
     init_result
         .as_ref()
-        .map(|_| ())
         .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
 pub fn load_session(path: impl AsRef<Path>, options: &OnnxSessionOptions) -> Result<Session> {
-    init_ort_environment()?;
+    let env = get_ort_environment()?;
+    let ort_err = |e: ort::Error<ort::session::builder::SessionBuilder>| anyhow::anyhow!("{e}");
 
-    let builder = Session::builder()?
-        .with_optimization_level(GraphOptimizationLevel::Level3)?
-        .with_intra_threads(options.intra_threads)?
-        .with_inter_threads(options.inter_threads)?
-        .with_intra_op_spinning(false)?;
+    let builder = Session::builder(env)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(ort_err)?
+        .with_intra_threads(options.intra_threads)
+        .map_err(ort_err)?
+        .with_inter_threads(options.inter_threads)
+        .map_err(ort_err)?
+        .with_intra_op_spinning(false)
+        .map_err(ort_err)?;
 
-    // Configure execution providers based on preference
-    #[cfg(not(feature = "ort-cuda"))]
-    let builder = builder;
+    // Configure GPU execution providers when requested and compiled in; ORT falls
+    // back to CPU automatically if a provider is unavailable at runtime.
+    let mut builder = if matches!(
+        options.execution_provider,
+        ExecutionProviderPreference::PreferGpu
+    ) {
+        #[allow(unused_mut)]
+        let mut providers: Vec<ort::ep::ExecutionProviderDispatch> = Vec::new();
+        #[cfg(feature = "ort-tensorrt")]
+        providers.push(ort::ep::TensorRT::default().build());
+        #[cfg(feature = "ort-cuda")]
+        providers.push(ort::ep::CUDA::default().build());
+        #[cfg(feature = "ort-rocm")]
+        providers.push(ort::ep::ROCm::default().build());
+        #[cfg(feature = "ort-coreml")]
+        providers.push(ort::ep::CoreML::default().build());
+        #[cfg(feature = "ort-directml")]
+        providers.push(ort::ep::DirectML::default().build());
 
-    #[cfg(feature = "ort-cuda")]
-    let builder = {
-        if matches!(
-            options.execution_provider,
-            ExecutionProviderPreference::PreferGpu
-        ) {
-            use ort::execution_providers::cuda::CUDAExecutionProvider;
-            tracing::info!("ONNX session configured with CUDA execution provider");
-            builder.with_execution_providers([CUDAExecutionProvider::default().build()])?
+        if !providers.is_empty() {
+            tracing::info!(
+                "ONNX session configured with {} GPU execution provider(s)",
+                providers.len()
+            );
+            builder
+                .with_execution_providers(providers)
+                .map_err(ort_err)?
         } else {
             builder
         }
+    } else {
+        builder
     };
 
     let session = builder.commit_from_file(path)?;

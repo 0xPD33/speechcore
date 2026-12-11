@@ -1,7 +1,7 @@
 use crate::backend::onnx_utils::{load_session, OnnxSessionOptions};
 use anyhow::{Context, Result};
-use ort::session::{Input, Output, Session};
-use ort::value::ValueType;
+use ort::session::Session;
+use ort::value::{Outlet, TensorElementType, ValueType};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ pub struct MoonshineModel {
     pub decoder_encoder_states: String,
     pub decoder_encoder_attention_mask: Option<String>,
     pub decoder_logits: String,
-    pub decoder_use_cache_branch: Option<(String, ort::tensor::TensorElementType)>,
+    pub decoder_use_cache_branch: Option<(String, TensorElementType)>,
     pub decoder_cached_input_ids: Option<String>,
     pub decoder_cached_encoder_states: Option<String>,
     pub decoder_cached_past_inputs: Vec<String>,
@@ -158,13 +158,13 @@ impl MoonshineModel {
 
         let (preprocess_input, preprocess_output) = if let Some(ref preprocess) = preprocess {
             (
-                resolve_input_name(
-                    &preprocess.inputs,
+                resolve_outlet_name(
+                    preprocess.inputs(),
                     &["input_values", "audio", "input"],
                     "preprocess input",
                 )?,
-                resolve_output_name(
-                    &preprocess.outputs,
+                resolve_outlet_name(
+                    preprocess.outputs(),
                     &["input_features", "features", "output"],
                     "preprocess output",
                 )?,
@@ -173,26 +173,26 @@ impl MoonshineModel {
             ("input_values".to_string(), "input_features".to_string())
         };
 
-        let encoder_input = resolve_input_name(
-            &encoder.inputs,
+        let encoder_input = resolve_outlet_name(
+            encoder.inputs(),
             &["input_features", "input_values", "features", "input"],
             "encoder input",
         )?;
         let encoder_attention_mask =
-            resolve_optional_input_name(&encoder.inputs, &["attention_mask"]);
-        let encoder_output = resolve_output_name(
-            &encoder.outputs,
+            resolve_optional_input_name(encoder.inputs(), &["attention_mask"]);
+        let encoder_output = resolve_outlet_name(
+            encoder.outputs(),
             &["encoder_hidden_states", "last_hidden_state", "output"],
             "encoder output",
         )?;
 
-        let decoder_input_ids = resolve_input_name(
-            &decoder.inputs,
+        let decoder_input_ids = resolve_outlet_name(
+            decoder.inputs(),
             &["input_ids", "tokens", "decoder_input_ids"],
             "decoder input_ids",
         )?;
-        let decoder_encoder_states = resolve_input_name(
-            &decoder.inputs,
+        let decoder_encoder_states = resolve_outlet_name(
+            decoder.inputs(),
             &[
                 "encoder_hidden_states",
                 "encoder_outputs",
@@ -201,11 +201,11 @@ impl MoonshineModel {
             "decoder encoder_hidden_states",
         )?;
         let decoder_encoder_attention_mask =
-            resolve_optional_input_name(&decoder.inputs, &["encoder_attention_mask"]);
+            resolve_optional_input_name(decoder.inputs(), &["encoder_attention_mask"]);
         let decoder_use_cache_branch =
-            resolve_optional_input_type(&decoder.inputs, &["use_cache_branch", "use_cache"]);
+            resolve_optional_input_type(decoder.inputs(), &["use_cache_branch", "use_cache"]);
         let decoder_logits =
-            resolve_output_name(&decoder.outputs, &["logits", "output"], "decoder logits")?;
+            resolve_outlet_name(decoder.outputs(), &["logits", "output"], "decoder logits")?;
 
         let (
             decoder_cached_input_ids,
@@ -214,13 +214,13 @@ impl MoonshineModel {
             decoder_cached_logits,
             decoder_cached_present_outputs,
         ) = if let Some(cached_session) = decoder_cached.as_ref() {
-            let cached_input_ids = resolve_input_name(
-                &cached_session.inputs,
+            let cached_input_ids = resolve_outlet_name(
+                cached_session.inputs(),
                 &["input_ids", "tokens", "decoder_input_ids"],
                 "cached decoder input_ids",
             )?;
-            let cached_encoder_states = resolve_input_name(
-                &cached_session.inputs,
+            let cached_encoder_states = resolve_outlet_name(
+                cached_session.inputs(),
                 &[
                     "encoder_hidden_states",
                     "encoder_outputs",
@@ -230,21 +230,21 @@ impl MoonshineModel {
             )?;
 
             let past_inputs = cached_session
-                .inputs
+                .inputs()
                 .iter()
-                .filter(|input| is_cache_tensor(&input.name))
-                .map(|input| input.name.clone())
+                .filter(|input| is_cache_tensor(input.name()))
+                .map(|input| input.name().to_string())
                 .collect::<Vec<_>>();
 
             let present_outputs = cached_session
-                .outputs
+                .outputs()
                 .iter()
-                .filter(|output| is_present_tensor(&output.name))
-                .map(|output| output.name.clone())
+                .filter(|output| is_present_tensor(output.name()))
+                .map(|output| output.name().to_string())
                 .collect::<Vec<_>>();
 
-            let cached_logits = resolve_output_name(
-                &cached_session.outputs,
+            let cached_logits = resolve_outlet_name(
+                cached_session.outputs(),
                 &["logits", "output"],
                 "cached decoder logits",
             )?;
@@ -287,7 +287,11 @@ impl MoonshineModel {
     }
 
     pub fn validate_model_dir(model_dir: impl AsRef<Path>) -> Result<()> {
-        let paths = Self::resolve_paths(model_dir.as_ref())?;
+        let dir = model_dir.as_ref();
+        if super::streaming::MoonshineStreamingModel::is_streaming_dir(dir) {
+            return super::streaming::MoonshineStreamingModel::validate_model_dir(dir);
+        }
+        let paths = Self::resolve_paths(dir)?;
 
         let merged_encoder = model_dir.as_ref().join(MERGED_ENCODER_ONNX);
         let merged_decoder = model_dir.as_ref().join(MERGED_DECODER_ONNX);
@@ -333,41 +337,27 @@ impl MoonshineModel {
     }
 }
 
-fn resolve_input_name(inputs: &[Input], candidates: &[&str], label: &str) -> Result<String> {
+fn resolve_outlet_name(outlets: &[Outlet], candidates: &[&str], label: &str) -> Result<String> {
     resolve_name(
-        inputs
-            .iter()
-            .map(|input| input.name.as_str())
-            .collect::<Vec<_>>(),
+        outlets.iter().map(Outlet::name).collect::<Vec<_>>(),
         candidates,
         label,
     )
 }
 
-fn resolve_output_name(outputs: &[Output], candidates: &[&str], label: &str) -> Result<String> {
-    resolve_name(
-        outputs
-            .iter()
-            .map(|output| output.name.as_str())
-            .collect::<Vec<_>>(),
-        candidates,
-        label,
-    )
-}
-
-fn resolve_optional_input_name(inputs: &[Input], candidates: &[&str]) -> Option<String> {
+fn resolve_optional_input_name(inputs: &[Outlet], candidates: &[&str]) -> Option<String> {
     for candidate in candidates {
         for input in inputs {
-            if input.name.eq_ignore_ascii_case(candidate) {
-                return Some(input.name.clone());
+            if input.name().eq_ignore_ascii_case(candidate) {
+                return Some(input.name().to_string());
             }
         }
     }
     for candidate in candidates {
         let candidate_lower = candidate.to_lowercase();
         for input in inputs {
-            if input.name.to_lowercase().contains(&candidate_lower) {
-                return Some(input.name.clone());
+            if input.name().to_lowercase().contains(&candidate_lower) {
+                return Some(input.name().to_string());
             }
         }
     }
@@ -375,14 +365,14 @@ fn resolve_optional_input_name(inputs: &[Input], candidates: &[&str]) -> Option<
 }
 
 fn resolve_optional_input_type(
-    inputs: &[Input],
+    inputs: &[Outlet],
     candidates: &[&str],
-) -> Option<(String, ort::tensor::TensorElementType)> {
+) -> Option<(String, TensorElementType)> {
     for candidate in candidates {
         for input in inputs {
-            if input.name.eq_ignore_ascii_case(candidate) {
-                if let ValueType::Tensor { ty, .. } = input.input_type {
-                    return Some((input.name.clone(), ty));
+            if input.name().eq_ignore_ascii_case(candidate) {
+                if let ValueType::Tensor { ty, .. } = input.dtype() {
+                    return Some((input.name().to_string(), *ty));
                 }
             }
         }
@@ -390,9 +380,9 @@ fn resolve_optional_input_type(
     for candidate in candidates {
         let candidate_lower = candidate.to_lowercase();
         for input in inputs {
-            if input.name.to_lowercase().contains(&candidate_lower) {
-                if let ValueType::Tensor { ty, .. } = input.input_type {
-                    return Some((input.name.clone(), ty));
+            if input.name().to_lowercase().contains(&candidate_lower) {
+                if let ValueType::Tensor { ty, .. } = input.dtype() {
+                    return Some((input.name().to_string(), *ty));
                 }
             }
         }
@@ -440,13 +430,13 @@ fn is_present_tensor(name: &str) -> bool {
     name.contains("present") || name.contains("key_values")
 }
 
-pub fn cached_input_shape(inputs: &[Input], name: &str) -> Result<Vec<i64>> {
+pub fn cached_input_shape(inputs: &[Outlet], name: &str) -> Result<Vec<i64>> {
     let input = inputs
         .iter()
-        .find(|input| input.name == name)
+        .find(|input| input.name() == name)
         .ok_or_else(|| anyhow::anyhow!("Cached decoder missing input: {}", name))?;
 
-    match &input.input_type {
+    match input.dtype() {
         ValueType::Tensor { shape, .. } => Ok(shape.to_vec()),
         _ => Err(anyhow::anyhow!(
             "Cached decoder input is not a tensor: {}",

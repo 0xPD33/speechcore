@@ -18,16 +18,16 @@ no-default-features = true
 [dependencies]
 portaudio = { version = "0.8.0", optional = true }
 ct2rs = { version = "0.11", features = ["whisper"], optional = true }
-ndarray = { version = "0.16.1", optional = true }
+ndarray = { version = "0.17", optional = true }
 serde_json = { version = "1.0", optional = true }
-reqwest = { version = "0.12", features = ["stream", "json"], optional = true }
-tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"], optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "fs", "macros"] }
 futures-util = { version = "0.3.31", optional = true }
 anyhow = "1"
 serde = { version = "1.0.218", features = ["derive"] }
 parking_lot = "0.12"
 rustfft = { version = "6.4", optional = true }
-ort = { version = "2.0.0-rc.10", features = ["ndarray"], optional = true }
+ort = { version = "2.0.0-rc.15", features = ["ndarray"], optional = true }
 chrono = "0.4"
 num_cpus = "1"
 whisper-rs = { version = "0.16", optional = true }
@@ -50,6 +50,7 @@ all-backends = [
     "backend-moonshine",
     "backend-parakeet",
     "backend-nemotron",
+    "backend-granite",
     "backend-whisper-cpp",
 ]
 audio-capture = ["dep:portaudio"]
@@ -61,6 +62,7 @@ backend-ctranslate2 = ["dep:ct2rs"]
 backend-moonshine = ["dep:ort", "dep:ndarray", "dep:serde_json", "dep:tokenizers"]
 backend-parakeet = ["dep:ort", "dep:ndarray", "dep:rustfft"]
 backend-nemotron = ["dep:ort", "dep:ndarray", "dep:rustfft", "model-downloads"]
+backend-granite = ["dep:ort", "dep:ndarray", "dep:tokenizers", "model-downloads"]
 backend-whisper-cpp = ["dep:whisper-rs", "model-downloads"]
 # Optional whisper.cpp acceleration (opt-in; base backend builds plain CPU so it
 # works on systems without the Vulkan SDK / OpenBLAS).
@@ -69,3 +71,6 @@ whisper-cpp-openblas = ["backend-whisper-cpp", "whisper-rs/openblas"]
 ort-cpu = ["dep:ort"]
 ort-cuda = ["dep:ort", "ort/cuda"]
 ort-tensorrt = ["dep:ort", "ort/tensorrt"]
+ort-coreml = ["dep:ort", "ort/coreml"]
+ort-directml = ["dep:ort", "ort/directml"]
+ort-rocm = ["dep:ort", "ort/rocm"]

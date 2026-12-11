@@ -13,7 +13,8 @@ use std::path::Path;
     not(feature = "backend-whisper-cpp"),
     not(feature = "backend-moonshine"),
     not(feature = "backend-parakeet"),
-    not(feature = "backend-nemotron")
+    not(feature = "backend-nemotron"),
+    not(feature = "backend-granite")
 ))]
 fn disabled_backend_error(feature: &str, backend: BackendType) -> TranscriptionError {
     TranscriptionError::BackendNotImplemented(format!(
@@ -143,6 +144,20 @@ pub async fn create_backend(
             #[cfg(not(feature = "backend-nemotron"))]
             {
                 Err(disabled_backend_error("backend-nemotron", backend_type))
+            }
+        }
+
+        BackendType::Granite => {
+            #[cfg(feature = "backend-granite")]
+            {
+                let granite_backend =
+                    super::granite::GraniteBackend::new(model_path, backend_config)?;
+                Ok(TranscriptionBackend::Granite(Box::new(granite_backend)))
+            }
+
+            #[cfg(not(feature = "backend-granite"))]
+            {
+                Err(disabled_backend_error("backend-granite", backend_type))
             }
         }
     }
@@ -313,6 +328,28 @@ pub fn validate_model_path(
                 super::nemotron::model::NemotronModel::validate_model_dir(path).map_err(|e| {
                     TranscriptionError::ConfigurationError(format!(
                         "Nemotron model directory invalid: {}",
+                        e
+                    ))
+                })
+            }
+        }
+
+        BackendType::Granite => {
+            #[cfg(not(feature = "backend-granite"))]
+            {
+                Err(disabled_backend_error("backend-granite", backend_type))
+            }
+
+            #[cfg(feature = "backend-granite")]
+            {
+                if !path.is_dir() {
+                    return Err(TranscriptionError::ConfigurationError(
+                        "Granite models must be directories".to_string(),
+                    ));
+                }
+                super::granite::GraniteBackend::validate_model_dir(path).map_err(|e| {
+                    TranscriptionError::ConfigurationError(format!(
+                        "Granite model directory invalid: {}",
                         e
                     ))
                 })
