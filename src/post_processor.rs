@@ -36,6 +36,7 @@ pub(crate) fn finish_text(processed: String, config: &PostProcessConfig) -> Stri
 }
 
 /// Same cleanup as `finish_text`, without forcing terminal punctuation mid-speech.
+#[cfg(feature = "runtime")]
 pub(crate) fn finish_live_text(processed: String, config: &PostProcessConfig) -> String {
     finish_text_with(processed, config, false)
 }

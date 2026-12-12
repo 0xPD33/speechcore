@@ -1565,7 +1565,8 @@ impl ManualAssembly {
             }
         }
 
-        let (committed_len, words) = self.format_preview(&open_raw, &app_config.post_process_config);
+        let (committed_len, words) =
+            self.format_preview(&open_raw, &app_config.post_process_config);
         let tentative_words: Vec<&str> = if words.is_empty() {
             self.preview.stable.clear();
             Vec::new()
@@ -1596,8 +1597,11 @@ impl ManualAssembly {
                 for (i, word) in words.iter().take(agreed).enumerate() {
                     if i < exact_agreed || i < committed_len {
                         next_stable.push(word.clone());
-                    } else if let Some(old) =
-                        self.preview.stable.get(i).filter(|old| same_word(old, word))
+                    } else if let Some(old) = self
+                        .preview
+                        .stable
+                        .get(i)
+                        .filter(|old| same_word(old, word))
                     {
                         next_stable.push(old.clone());
                     } else {
