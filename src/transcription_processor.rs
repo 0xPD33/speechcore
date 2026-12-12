@@ -349,15 +349,22 @@ impl TranscriptionProcessor {
             let inference_start = Instant::now();
             let segment_duration = (segment.end_time - segment.start_time) as f32;
 
-            let result = run_backend(
-                backend_ref,
-                &segment.samples,
-                segment.sample_rate,
-                language,
-                app_config,
-                &app_config.common_transcription_options,
-                initial_prompt,
-            );
+            let infer = || {
+                run_backend(
+                    backend_ref,
+                    &segment.samples,
+                    segment.sample_rate,
+                    language,
+                    app_config,
+                    &app_config.common_transcription_options,
+                    initial_prompt,
+                )
+            };
+            let mut result = infer();
+            if segment.is_manual && result.is_err() {
+                tracing::warn!("Retrying failed manual chunk");
+                result = infer();
+            }
 
             match result {
                 Ok(transcription) => {
@@ -375,7 +382,6 @@ impl TranscriptionProcessor {
                             "Transcription timing: Segment length: {:.2}s, Inference time: {:.2}s, Total: {:.2}s, RTF: {:.2}",
                             segment_duration, inference_secs, total_secs, inference_secs / segment_duration
                         );
-                        tracing::info!("Transcription (raw): '{}'", transcription);
                     }
 
                     let raw = transcription.clone();
@@ -383,10 +389,6 @@ impl TranscriptionProcessor {
                         transcription,
                         &app_config.post_process_config,
                     );
-
-                    if log_stats_enabled {
-                        tracing::info!("Transcription (processed): '{}'", processed_transcription);
-                    }
 
                     {
                         let mut audio_data = audio_visualization_data.write();
@@ -629,6 +631,7 @@ impl TranscriptionProcessor {
         let backend_status = self.backend_status.clone();
         let session_ledger = self.session_ledger.clone();
         let manual_assembly = Arc::new(Mutex::new(None));
+        let mut skipped_session = None;
 
         let log_stats_enabled = app_config.debug_config.log_stats_enabled;
 
@@ -683,10 +686,20 @@ impl TranscriptionProcessor {
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                if !backend_ready.load(Ordering::Relaxed) {
+                let skipped = segment.is_manual
+                    && skipped_session.is_some()
+                    && skipped_session == segment.session_id;
+                if skipped || !backend_ready.load(Ordering::Relaxed) {
                     backend_status
                         .write()
-                        .report_error("No model loaded; recording not transcribed");
+                        .report_error("Model unavailable during recording. No transcript sent.");
+                    if segment.is_manual {
+                        skipped_session = segment.session_id.clone();
+                        *manual_assembly.lock() = None;
+                        audio_visualization_data
+                            .write()
+                            .set_processing_state(ProcessingState::Error);
+                    }
                     if let (true, false, Some(id)) = (
                         segment.is_manual,
                         segment.partial,
@@ -747,6 +760,8 @@ impl TranscriptionProcessor {
                 carry: Vec::new(),
                 carry_speech: Some(Vec::new()),
                 texts: Vec::new(),
+                raw_chunks: Vec::new(),
+                failed: false,
                 preview: Preview::default(),
                 drained: 0,
                 recording: app_config
@@ -756,6 +771,18 @@ impl TranscriptionProcessor {
             });
         }
         let state = guard.as_mut()?;
+        if state.failed {
+            if !segment.partial {
+                *guard = None;
+                backend_status.write().report_error(
+                    "A recording chunk failed twice. No incomplete transcript was sent.",
+                );
+                audio_visualization_data
+                    .write()
+                    .set_processing_state(ProcessingState::Error);
+            }
+            return None;
+        }
         let offset = state.carry.len();
         state.carry.extend_from_slice(&segment.samples);
         if let Some(recording) = &mut state.recording {
@@ -875,9 +902,11 @@ impl TranscriptionProcessor {
                     .texts
                     .last()
                     .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
-                if let Some(chunk) = transcribe(chunk, prompt.as_deref()) {
-                    state.add_chunk(start, split, chunk, segment.sample_rate);
-                }
+                let Some(chunk) = transcribe(chunk, prompt.as_deref()) else {
+                    state.failed = true;
+                    return None;
+                };
+                state.add_chunk(start, split, chunk, segment.sample_rate);
             }
         }
 
@@ -987,10 +1016,9 @@ impl TranscriptionProcessor {
                 let mut rest = Vec::with_capacity(keep - lead + pad);
                 rest.extend_from_slice(&state.carry[lead..keep]);
                 rest.resize(rest.len() + pad, 0.0);
-                if let Some(chunk) = transcribe(rest, prompt.as_deref()) {
-                    let start = state.drained;
-                    state.add_chunk(start, keep, chunk, segment.sample_rate);
-                }
+                let chunk = transcribe(rest, prompt.as_deref())?;
+                let start = state.drained;
+                state.add_chunk(start, keep, chunk, segment.sample_rate);
             }
         }
         let record = state.recording.take().map(|recording| {
@@ -1000,7 +1028,16 @@ impl TranscriptionProcessor {
                 .map_or_else(String::new, |b| b.capabilities().name.to_string());
             recording.finish(segment.sample_rate, backend, language)
         });
-        Some((state.texts.join(" "), record))
+        // A replacement or sentence can span a cut. Never run replacements twice.
+        let config = &app_config.post_process_config;
+        let chunks = state
+            .raw_chunks
+            .into_iter()
+            .map(|raw| post_processor::clean_chunk(raw, config))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>();
+        let text = post_processor::finish_text(chunks.join(" "), config);
+        Some((text, record))
     }
 
     /// The chunk length to aim for and the longest audio one backend call gets.
@@ -1136,6 +1173,8 @@ struct ManualAssembly {
     /// Speech ranges in `carry`. `None` when the live VAD did not run.
     carry_speech: Option<Vec<Range<usize>>>,
     texts: Vec<String>,
+    raw_chunks: Vec<String>,
+    failed: bool,
     preview: Preview,
     /// Session samples already cut from the front of `carry`.
     drained: usize,
@@ -1559,6 +1598,10 @@ impl ManualAssembly {
 
     /// Keeps a transcribed chunk that starts `start` samples into the session.
     fn add_chunk(&mut self, start: usize, len: usize, chunk: ChunkText, sample_rate: usize) {
+        let raw = chunk.raw.trim();
+        if !raw.is_empty() {
+            self.raw_chunks.push(raw.to_string());
+        }
         let text = chunk.text.trim().to_string();
         if let Some(recording) = &mut self.recording {
             let at = |sample: usize| sample as f64 / sample_rate as f64;

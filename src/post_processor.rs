@@ -10,6 +10,10 @@ use crate::config::PostProcessConfig;
 /// Applies configured cleaning rules to remove dashes and normalize whitespace
 /// based on the provided configuration.
 pub fn post_process_text(text: String, config: &PostProcessConfig) -> String {
+    finish_text(clean_chunk(text, config), config)
+}
+
+pub(crate) fn clean_chunk(text: String, config: &PostProcessConfig) -> String {
     if !config.enabled {
         return text;
     }
@@ -22,6 +26,14 @@ pub fn post_process_text(text: String, config: &PostProcessConfig) -> String {
 
     if config.remove_trailing_dashes {
         processed = remove_trailing_dashes(processed);
+    }
+
+    processed
+}
+
+pub(crate) fn finish_text(mut processed: String, config: &PostProcessConfig) -> String {
+    if !config.enabled {
+        return processed;
     }
 
     if config.remove_fillers {

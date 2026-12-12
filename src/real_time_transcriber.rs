@@ -916,22 +916,27 @@ impl RealTimeTranscriber {
                                                         &processing_manual_session,
                                                         &session_id,
                                                     ) {
-                                                        // Session completed successfully - play completion sound
-                                                        if let Some(player) = &feedback_sink_for_task {
-                                                            player.play(FeedbackEvent::SessionComplete);
-                                                        }
-
-                                                        // Set processing state to completed on successful manual transcription
+                                                        // The queue accepted the audio, but inference may have failed.
                                                         {
                                                             let mut audio_data = audio_viz_data.write();
+                                                            if audio_data.processing_state == ProcessingState::Error {
+                                                                return;
+                                                            }
                                                             audio_data.set_processing_state(ProcessingState::Completed);
+                                                        }
+                                                        if let Some(player) = &feedback_sink_for_task {
+                                                            player.play(FeedbackEvent::SessionComplete);
                                                         }
 
                                                         // Brief delay then return to idle
                                                         tokio::time::sleep(Duration::from_millis(2000)).await;
                                                         {
                                                             let mut audio_data = audio_viz_data.write();
-                                                            audio_data.set_processing_state(ProcessingState::Idle);
+                                                            if audio_data.processing_state == ProcessingState::Completed
+                                                                && audio_data.processing_state_duration() >= Duration::from_secs(2)
+                                                            {
+                                                                audio_data.set_processing_state(ProcessingState::Idle);
+                                                            }
                                                         }
                                                     }
                                                 });

@@ -57,11 +57,16 @@ impl StatsReporter {
         // Spawn an async task to periodically report transcription statistics
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(STATS_INTERVAL_SECS));
+            let mut last_report = String::new();
             while running.load(Ordering::Relaxed) {
                 interval.tick().await;
                 if let Some(stats) = transcription_stats.try_lock() {
                     if stats.segments_processed > 0 {
                         let stats_report = stats.report();
+                        drop(stats);
+                        if stats_report == last_report {
+                            continue;
+                        }
                         tracing::info!("\n--- Periodic Transcription Statistics ---");
                         tracing::info!("{}", stats_report);
                         tracing::info!("------------------------------------------\n");
@@ -76,6 +81,8 @@ impl StatsReporter {
                             Ok(mut file) => {
                                 if let Err(e) = writeln!(file, "{}", file_content) {
                                     tracing::warn!("Failed to write to stats file: {}", e);
+                                } else {
+                                    last_report = stats_report;
                                 }
                             }
                             Err(e) => tracing::warn!("Failed to open stats file: {}", e),
