@@ -648,12 +648,23 @@ impl AudioProcessor {
     }
 
     /// Waits until the speaker is quiet, at most `max`, so Stop does not cut
-    /// off the last word. Returns whether the speaker was talking at the call.
+    /// off the last word. Always waits a short floor (`160 ms`, capped by `max`)
+    /// so buffered PipeWire/CPAL audio finishes arriving before the mic closes.
     pub async fn wait_until_quiet(&self, max: Duration) -> bool {
         let quiet = || self.quiet_frames.load(Ordering::Relaxed) >= QUIET_FRAMES;
-        let talking = !quiet();
-        let deadline = tokio::time::Instant::now() + max;
-        while !quiet() && tokio::time::Instant::now() < deadline {
+        let now = tokio::time::Instant::now();
+        let floor = now + max.min(Duration::from_millis(160));
+        let deadline = now + max;
+        let mut talking = !quiet();
+        loop {
+            let t = tokio::time::Instant::now();
+            let is_quiet = quiet();
+            if !is_quiet {
+                talking = true;
+            }
+            if t >= deadline || (t >= floor && is_quiet) {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         talking
