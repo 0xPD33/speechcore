@@ -88,6 +88,8 @@ const PREVIEW_MAX_SECONDS: f32 = 16.0;
 const PREVIEW_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(2);
 /// Shortest pause that a chunk may be cut at.
 const MIN_PAUSE_SECONDS: f32 = 0.3;
+/// Preferred pause length for committing a preview span into a real chunk.
+const PREVIEW_COMMIT_PAUSE_SECONDS: f32 = 0.45;
 /// Silence added after a chunk: models such as Parakeet drop a word that ends
 /// right at the end of the audio.
 const TAIL_PAD_SECONDS: f32 = 0.5;
@@ -577,7 +579,11 @@ impl TranscriptionProcessor {
                         }
                         let partial =
                             tokio::task::spawn_blocking(move || b.stream_push(&samples)).await;
-                        if let Ok(Ok(text)) = partial {
+                        if let Ok(Ok(raw)) = partial {
+                            let text = post_processor::finish_live_text(
+                                post_processor::clean_chunk(raw, &app_config.post_process_config),
+                                &app_config.post_process_config,
+                            );
                             if !text.is_empty() {
                                 let _ = transcript_tx.send(TranscriptionMessage {
                                     text,
@@ -596,7 +602,11 @@ impl TranscriptionProcessor {
                         active = false;
                         let final_partial =
                             tokio::task::spawn_blocking(move || b.stream_finish()).await;
-                        if let Ok(Ok(text)) = final_partial {
+                        if let Ok(Ok(raw)) = final_partial {
+                            let text = post_processor::finish_live_text(
+                                post_processor::clean_chunk(raw, &app_config.post_process_config),
+                                &app_config.post_process_config,
+                            );
                             if !text.is_empty() {
                                 // Interim only; the segment path emits the committed final.
                                 let _ = transcript_tx.send(TranscriptionMessage {
@@ -914,7 +924,7 @@ impl TranscriptionProcessor {
             let live = chunking && app_config.manual_mode_config.live_preview;
             if let Some(send) = preview.filter(|_| live) {
                 if let Some(text) =
-                    state.preview(backend, language, app_config, segment.sample_rate)
+                    state.preview(backend, language, app_config, stats, segment.sample_rate)
                 {
                     send(text);
                 }
@@ -1212,12 +1222,13 @@ struct Preview {
     next_at: Option<Instant>,
     /// Session sample where the open preview audio starts (at or after `drained`).
     anchor: usize,
-    /// Preview text locked at pauses between `drained` and `anchor`.
-    locked_texts: Vec<String>,
+    /// Raw text locked at pauses between `drained` and `anchor` when final
+    /// decoding differs from preview decoding (e.g. beam search on Stop).
+    locked_raw: Vec<String>,
     /// Session sample where the previewed audio starts.
     open_start: usize,
     /// Number of committed chunks seen by the last preview pass.
-    last_texts_len: usize,
+    last_raw_len: usize,
     /// Number of locked preview spans seen by the last preview pass.
     last_locked_len: usize,
     /// Session sample where the last VAD speech ended at the previous pass.
@@ -1228,13 +1239,10 @@ struct Preview {
     last_pass_audio_end: Option<usize>,
     /// Full unsplit output of the last preview pass, for zero-latency Stop reuse.
     last_pass: Option<PreviewPass>,
-    /// Words of the previewed audio that two passes in a row agreed on. They
-    /// stay until the chunk that holds them is transcribed.
+    /// Full post-processed session words from the previous preview pass.
+    prev_words: Vec<String>,
+    /// Confirmed words currently shown as solid in the live preview.
     stable: Vec<String>,
-    /// Candidate casing/punctuation edits on recent `stable` words awaiting a second pass.
-    pending_edits: Vec<(usize, String)>,
-    /// The words after `stable` in the last pass.
-    last_rest: Vec<String>,
     /// The last stable and tentative text sent.
     sent: (String, String),
     /// A pass took too long; no more previews in this session.
@@ -1242,25 +1250,51 @@ struct Preview {
 }
 
 impl ManualAssembly {
-    fn compose_preview_text(&self) -> String {
-        self.texts
+    fn format_preview(
+        &self,
+        open_raw: &str,
+        config: &crate::config::PostProcessConfig,
+    ) -> (usize, Vec<String>) {
+        let mut chunks: Vec<String> = self
+            .raw_chunks
             .iter()
-            .chain(&self.preview.locked_texts)
-            .cloned()
-            .chain((!self.preview.stable.is_empty()).then(|| self.preview.stable.join(" ")))
-            .collect::<Vec<_>>()
-            .join(" ")
+            .chain(&self.preview.locked_raw)
+            .map(|raw| post_processor::clean_chunk(raw.clone(), config))
+            .filter(|text| !text.is_empty())
+            .collect();
+        let prefix_words: Vec<String> = if chunks.is_empty() {
+            Vec::new()
+        } else {
+            post_processor::finish_live_text(chunks.join(" "), config)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        };
+        let open_clean = post_processor::clean_chunk(open_raw.to_string(), config);
+        if !open_clean.is_empty() {
+            chunks.push(open_clean);
+        }
+        let words: Vec<String> = post_processor::finish_live_text(chunks.join(" "), config)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let committed_len = prefix_words
+            .iter()
+            .zip(&words)
+            .take_while(|(a, b)| same_word(a, b))
+            .count();
+        (committed_len, words)
     }
 
     /// The session text so far, and the newest words that may still change.
-    /// The preview transcribes the audio after its rolling pause anchor, so
-    /// inference cost stays bounded on long recordings. `None` when nothing
-    /// changed, or when the next preview is not due yet.
+    /// Commits completed phrases at pauses so preview and final stay aligned
+    /// while keeping inference cost bounded on long recordings.
     fn preview(
         &mut self,
         backend: &Arc<Mutex<Option<Arc<TranscriptionBackend>>>>,
         language: &str,
         app_config: &SpeechConfig,
+        stats: &Arc<Mutex<TranscriptionStats>>,
         sample_rate: usize,
     ) -> Option<(String, String)> {
         let started = Instant::now();
@@ -1268,21 +1302,19 @@ impl ManualAssembly {
             return None;
         }
         let backend = backend.lock().as_ref().map(Arc::clone)?;
-        // A streaming backend sends its own live text.
-        if backend.supports_streaming() {
-            return None;
-        }
         let seconds = |s: f32| (s as f64 * sample_rate as f64).round() as usize;
         let first = self.preview.next_at.is_none();
 
-        // A real chunk was committed: reset preview state to the new carry start.
+        // A real chunk was committed externally: advance preview anchor to carry start.
         if self.preview.anchor < self.drained {
+            let had_slid = self.preview.open_start > self.preview.anchor;
             self.preview.anchor = self.drained;
-            self.preview.locked_texts.clear();
+            self.preview.locked_raw.clear();
             self.preview.open_start = self.drained;
-            self.preview.stable.clear();
-            self.preview.pending_edits.clear();
-            self.preview.last_rest.clear();
+            if had_slid {
+                self.preview.stable.clear();
+                self.preview.prev_words.clear();
+            }
             self.preview.last_speech_end = None;
             self.preview.last_speech_samples = 0;
             self.preview.last_pass_audio_end = None;
@@ -1292,83 +1324,124 @@ impl ManualAssembly {
         // Force greedy decoding for interim previews; final transcription keeps beam_size.
         let mut preview_options = app_config.common_transcription_options.clone();
         preview_options.beam_size = 1;
+        let preview_matches_final = app_config.common_transcription_options.beam_size <= 1
+            || !backend_uses_beam_size(backend.backend_type());
 
         let len = self.carry.len();
         let anchor_in_carry = self.preview.anchor - self.drained;
         let min_tail = seconds(PREVIEW_MIN_TAIL_SECONDS);
         let commit_trigger = seconds(PREVIEW_COMMIT_SECONDS) + min_tail;
         let lead_keep = seconds(LEAD_KEEP_SECONDS);
+        let tail_keep = seconds(TAIL_KEEP_SECONDS);
 
-        // Lock completed phrases at a VAD pause so the open preview window stays short.
-        if len - anchor_in_carry >= commit_trigger {
-            if let Some(speech) = self.carry_speech.as_deref() {
+        // Commit completed phrases at a VAD pause so preview cost stays bounded and
+        // greedy backends reuse the exact same phrase chunks at Stop.
+        let pause_commit = if len - anchor_in_carry >= commit_trigger {
+            self.carry_speech.as_deref().and_then(|speech| {
                 let min_commit = anchor_in_carry + seconds(4.0);
                 let max_commit = len - min_tail;
-                let split = pause_points(speech, len, seconds(MIN_PAUSE_SECONDS))
-                    .into_iter()
-                    .filter(|&p| p >= min_commit && p <= max_commit)
-                    .max();
-                if let Some(split) = split {
-                    let has_speech = speech_in(speech, &(anchor_in_carry..split)) >= seconds(0.1);
-                    let lock_result = if has_speech {
-                        let lock_start =
-                            speech_lead_start(Some(speech), anchor_in_carry, lead_keep).min(split);
-                        let pad = seconds(TAIL_PAD_SECONDS);
-                        let mut samples = Vec::with_capacity(split - lock_start + pad);
-                        samples.extend_from_slice(&self.carry[lock_start..split]);
-                        samples.resize(samples.len() + pad, 0.0);
-                        let prompt = self
-                            .preview
-                            .locked_texts
-                            .last()
-                            .or(self.texts.last())
-                            .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
-                        run_backend(
-                            &backend,
-                            &samples,
-                            sample_rate,
-                            language,
-                            app_config,
-                            &preview_options,
-                            prompt.as_deref(),
-                        )
-                        .map(|raw| {
-                            post_processor::post_process_text(raw, &app_config.post_process_config)
-                        })
-                    } else {
-                        Ok(String::new())
-                    };
-                    if let Ok(locked_text) = lock_result {
-                        let prev_stable = std::mem::take(&mut self.preview.stable);
-                        let trimmed = locked_text.trim();
-                        if !trimmed.is_empty() {
-                            self.preview.locked_texts.push(trimmed.to_string());
-                        }
-                        self.preview.anchor = self.drained + split;
-                        self.preview.open_start = self.preview.anchor;
-                        self.preview.pending_edits.clear();
-                        self.preview.last_speech_end = None;
-                        self.preview.last_speech_samples = 0;
-                        self.preview.last_pass_audio_end = None;
-                        self.preview.last_pass = None;
-                        // Keep remaining stable words in `last_rest` so matching words
-                        // in the new tail promote straight back to `stable`.
-                        let locked_words: Vec<&str> = trimmed.split_whitespace().collect();
-                        let prev_refs: Vec<&str> = prev_stable.iter().map(String::as_str).collect();
-                        let tail_offset = suffix_after_words(&prev_refs, &locked_words);
-                        self.preview.last_rest = prev_stable[tail_offset..].to_vec();
+                let find_pause = |min_pause: f32| {
+                    pause_points(speech, len, seconds(min_pause))
+                        .into_iter()
+                        .filter(|&p| p >= min_commit && p <= max_commit)
+                        .max()
+                };
+                let split = find_pause(PREVIEW_COMMIT_PAUSE_SECONDS)
+                    .or_else(|| find_pause(MIN_PAUSE_SECONDS))?;
+                let has_speech = speech_in(speech, &(anchor_in_carry..split)) >= seconds(0.1);
+                let lock_start =
+                    speech_lead_start(Some(speech), anchor_in_carry, lead_keep).min(split);
+                let lock_end = speech
+                    .iter()
+                    .filter(|r| r.start < split && r.end > anchor_in_carry)
+                    .map(|r| r.end.min(split))
+                    .max()
+                    .map_or(split, |last_end| (last_end + tail_keep).min(split))
+                    .max(lock_start);
+                Some((split, has_speech, lock_start, lock_end))
+            })
+        } else {
+            None
+        };
+        if let Some((split, has_speech, lock_start, lock_end)) = pause_commit {
+            let lock_started = Instant::now();
+            let lock_result = if has_speech {
+                let pad = seconds(TAIL_PAD_SECONDS);
+                let mut samples = Vec::with_capacity(lock_end - lock_start + pad);
+                samples.extend_from_slice(&self.carry[lock_start..lock_end]);
+                samples.resize(samples.len() + pad, 0.0);
+                let prompt = self
+                    .preview
+                    .locked_raw
+                    .last()
+                    .or(self.texts.last())
+                    .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
+                run_backend(
+                    &backend,
+                    &samples,
+                    sample_rate,
+                    language,
+                    app_config,
+                    &preview_options,
+                    prompt.as_deref(),
+                )
+            } else {
+                Ok(String::new())
+            };
+            if let Ok(raw) = lock_result {
+                let lock_secs = lock_started.elapsed().as_secs_f32();
+                if preview_matches_final && self.preview.anchor == self.drained {
+                    let start = self.drained;
+                    self.drained += split;
+                    if let Some(speech) = self.carry_speech.as_mut() {
+                        split_speech(speech, split);
                     }
+                    self.carry.drain(..split);
+                    if has_speech {
+                        let duration = (lock_end - lock_start) as f32 / sample_rate as f32;
+                        if let Some(mut stats_lock) = stats.try_lock() {
+                            stats_lock.update(duration, lock_secs, lock_secs);
+                        }
+                        let text = post_processor::post_process_text(
+                            raw.clone(),
+                            &app_config.post_process_config,
+                        );
+                        self.add_chunk(
+                            start,
+                            split,
+                            ChunkText {
+                                raw,
+                                text,
+                                inference_secs: lock_secs,
+                            },
+                            sample_rate,
+                        );
+                    }
+                    self.preview.anchor = self.drained;
+                    self.preview.open_start = self.drained;
+                } else {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        self.preview.locked_raw.push(trimmed.to_string());
+                    }
+                    self.preview.anchor = self.drained + split;
+                    self.preview.open_start = self.preview.anchor;
                 }
+                self.preview.last_speech_end = None;
+                self.preview.last_speech_samples = 0;
+                self.preview.last_pass_audio_end = None;
+                self.preview.last_pass = None;
             }
         }
 
+        let len = self.carry.len();
         let anchor_in_carry = self.preview.anchor - self.drained;
         // Only a long run without a pause exceeds this; then the start is not shown.
         let from = anchor_in_carry.max(len.saturating_sub(seconds(PREVIEW_MAX_SECONDS)));
         let open_start = self.drained + from;
 
         // Skip re-transcribing the same audio during silent pauses after one settled
-        // pass, and promote lingering tentative words to stable at zero inference cost.
+        // pass, and promote the full settled pass to solid at zero inference cost.
         if let Some(speech) = self.carry_speech.as_deref() {
             let speech_samples = speech_in(speech, &(from..len));
             let speech_end = speech
@@ -1389,15 +1462,16 @@ impl ManualAssembly {
             if !needs_settle
                 && self.preview.next_at.is_some()
                 && self.preview.open_start == open_start
-                && self.preview.last_texts_len == self.texts.len()
-                && self.preview.last_locked_len == self.preview.locked_texts.len()
+                && self.preview.last_raw_len == self.raw_chunks.len()
+                && self.preview.last_locked_len == self.preview.locked_raw.len()
                 && speech_end == self.preview.last_speech_end
                 && speech_samples == self.preview.last_speech_samples
             {
                 self.preview.next_at = Some(started + PREVIEW_INTERVAL);
-                if !self.preview.last_rest.is_empty() {
-                    self.preview.stable.append(&mut self.preview.last_rest);
-                    let update = (self.compose_preview_text(), String::new());
+                if self.preview.stable != self.preview.prev_words || !self.preview.sent.1.is_empty()
+                {
+                    self.preview.stable = self.preview.prev_words.clone();
+                    let update = (self.preview.stable.join(" "), String::new());
                     if update != self.preview.sent {
                         self.preview.sent = update.clone();
                         return Some(update);
@@ -1408,21 +1482,21 @@ impl ManualAssembly {
             self.preview.last_speech_end = speech_end;
             self.preview.last_speech_samples = speech_samples;
         }
-        self.preview.last_texts_len = self.texts.len();
-        self.preview.last_locked_len = self.preview.locked_texts.len();
+        self.preview.last_raw_len = self.raw_chunks.len();
+        self.preview.last_locked_len = self.preview.locked_raw.len();
 
         let pass_started = Instant::now();
         let heard = self
             .carry_speech
             .as_deref()
             .is_none_or(|speech| speech_in(speech, &(from..len)) >= seconds(0.1));
-        let open = if heard {
+        let open_raw = if heard {
             let preview_start = speech_lead_start(self.carry_speech.as_deref(), from, lead_keep);
             let preview_end = self
                 .carry_speech
                 .as_deref()
                 .and_then(|speech| speech.last())
-                .map(|last| (last.end + seconds(TAIL_KEEP_SECONDS)).min(len))
+                .map(|last| (last.end + tail_keep).min(len))
                 .unwrap_or(len)
                 .max(preview_start);
             let pad = seconds(TAIL_PAD_SECONDS);
@@ -1431,7 +1505,7 @@ impl ManualAssembly {
             samples.resize(samples.len() + pad, 0.0);
             let prompt = self
                 .preview
-                .locked_texts
+                .locked_raw
                 .last()
                 .or(self.texts.last())
                 .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
@@ -1446,15 +1520,15 @@ impl ManualAssembly {
             ) {
                 Ok(raw) => {
                     let inference_secs = pass_started.elapsed().as_secs_f32();
-                    let processed = post_processor::post_process_text(
-                        raw.clone(),
-                        &app_config.post_process_config,
-                    );
                     self.preview.last_pass_audio_end = Some(preview_end);
                     if from == 0 && self.preview.anchor == self.drained {
+                        let processed = post_processor::post_process_text(
+                            raw.clone(),
+                            &app_config.post_process_config,
+                        );
                         self.preview.last_pass = Some(PreviewPass {
-                            raw,
-                            text: processed.clone(),
+                            raw: raw.clone(),
+                            text: processed,
                             inference_secs,
                             audio_start: preview_start,
                             audio_end: preview_end,
@@ -1468,7 +1542,7 @@ impl ManualAssembly {
                     } else {
                         self.preview.last_pass = None;
                     }
-                    processed
+                    raw
                 }
                 Err(e) => {
                     tracing::debug!("Preview failed: {e}");
@@ -1481,95 +1555,91 @@ impl ManualAssembly {
             String::new()
         };
 
-        // The preview window slid forward: clear words from before the window.
+        // The preview window slid past anchor during uninterrupted speech: reset tracking.
+        let slid = open_start > self.preview.anchor;
         if self.preview.open_start != open_start {
             self.preview.open_start = open_start;
-            self.preview.stable.clear();
-            self.preview.pending_edits.clear();
-            self.preview.last_rest.clear();
-        }
-        // The newest words change from pass to pass. A word is shown as stable
-        // once two passes in a row agree on it, and it is not taken back.
-        let open_words: Vec<&str> = open.split_whitespace().collect();
-        let stable_refs: Vec<&str> = self.preview.stable.iter().map(String::as_str).collect();
-        let rest_start = suffix_after_words(&open_words, &stable_refs);
-        // Refine casing/punctuation on the recent tail of `stable` only when two
-        // consecutive passes agree on the exact revision, avoiding comma/case flicker.
-        const STABLE_REFINE_WINDOW: usize = 4;
-        let mut next_pending = Vec::new();
-        let mut si = self.preview.stable.len();
-        let mut oi = rest_start;
-        let min_si = self
-            .preview
-            .stable
-            .len()
-            .saturating_sub(STABLE_REFINE_WINDOW);
-        while si > min_si && oi > 0 {
-            si -= 1;
-            oi -= 1;
-            if same_word(&self.preview.stable[si], open_words[oi]) {
-                if self.preview.stable[si] != open_words[oi] {
-                    let confirmed = self
-                        .preview
-                        .pending_edits
-                        .iter()
-                        .any(|(idx, word)| *idx == si && word == open_words[oi]);
-                    if confirmed {
-                        self.preview.stable[si].clear();
-                        self.preview.stable[si].push_str(open_words[oi]);
-                    } else {
-                        next_pending.push((si, open_words[oi].to_string()));
-                    }
-                }
-            } else if rest_start != self.preview.stable.len() {
-                break;
+            if slid {
+                self.preview.stable.clear();
+                self.preview.prev_words.clear();
             }
         }
-        self.preview.pending_edits = next_pending;
 
-        let rest = &open_words[rest_start..];
-        let exact_agreed = rest
-            .iter()
-            .zip(&self.preview.last_rest)
-            .take_while(|(&a, b)| a == b.as_str())
-            .count();
-        let loose_agreed = rest
-            .iter()
-            .zip(&self.preview.last_rest)
-            .take_while(|(a, b)| same_word(a, b))
-            .count();
-        // Require exact spelling near the live edge, but never let a punctuation
-        // wobble stall tentative words more than 3 words behind the frontier.
-        let agreed = exact_agreed.max(loose_agreed.min(rest.len().saturating_sub(3)));
-        self.preview
-            .stable
-            .extend(rest[..agreed].iter().map(|w| (*w).to_string()));
-        self.preview.last_rest = rest[agreed..].iter().map(|w| (*w).to_string()).collect();
-
-        let text = self.compose_preview_text();
+        let (committed_len, words) = self.format_preview(&open_raw, &app_config.post_process_config);
+        let tentative_words: Vec<&str> = if words.is_empty() {
+            self.preview.stable.clear();
+            Vec::new()
+        } else {
+            let exact_agreed = self
+                .preview
+                .prev_words
+                .iter()
+                .zip(&words)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let loose_agreed = self
+                .preview
+                .prev_words
+                .iter()
+                .zip(&words)
+                .take_while(|(a, b)| same_word(a, b))
+                .count();
+            // Require exact spelling near the live edge, but never let a punctuation
+            // wobble stall tentative words more than 3 words behind the frontier.
+            let pass_agreed = exact_agreed.max(loose_agreed.min(words.len().saturating_sub(3)));
+            let agreed = pass_agreed.max(committed_len);
+            let shrunk_confirmed = !self.preview.prev_words.is_empty()
+                && exact_agreed == self.preview.prev_words.len()
+                && exact_agreed <= words.len();
+            if agreed >= self.preview.stable.len() || shrunk_confirmed {
+                let mut next_stable = Vec::with_capacity(agreed);
+                for (i, word) in words.iter().take(agreed).enumerate() {
+                    if i < exact_agreed || i < committed_len {
+                        next_stable.push(word.clone());
+                    } else if let Some(old) =
+                        self.preview.stable.get(i).filter(|old| same_word(old, word))
+                    {
+                        next_stable.push(old.clone());
+                    } else {
+                        next_stable.push(word.clone());
+                    }
+                }
+                self.preview.stable = next_stable;
+                words[agreed..].iter().map(String::as_str).collect()
+            } else {
+                // Hold the shown solid prefix for one pass against single-pass glitches;
+                // if the revision persists on the next pass, `exact_agreed` accepts it.
+                let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let stable_refs: Vec<&str> =
+                    self.preview.stable.iter().map(String::as_str).collect();
+                let rest_start = suffix_after_words(&word_refs, &stable_refs);
+                word_refs[rest_start..].to_vec()
+            }
+        };
+        let text = self.preview.stable.join(" ");
         let settle_tail = seconds(PREVIEW_SETTLE_TAIL_SECONDS);
         let settled = self.preview.last_speech_end.is_some_and(|end| {
             let end_in_carry = end.saturating_sub(self.drained);
             len >= end_in_carry + settle_tail
         });
-        let tentative = if settled || self.preview.last_rest.is_empty() {
-            self.preview.last_rest.join(" ")
+        let tentative = if settled || tentative_words.is_empty() {
+            tentative_words.join(" ")
         } else {
-            let last_idx = self.preview.last_rest.len() - 1;
-            self.preview
-                .last_rest
+            let last_idx = tentative_words.len() - 1;
+            tentative_words
                 .iter()
                 .enumerate()
-                .map(|(i, w)| {
+                .map(|(i, &w)| {
                     if i == last_idx {
                         trim_mid_speech_punct(w)
                     } else {
-                        w.as_str()
+                        w
                     }
                 })
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        self.preview.prev_words = words;
 
         let open_cost = pass_started.elapsed();
         let total_cost = started.elapsed();

@@ -31,7 +31,20 @@ pub(crate) fn clean_chunk(text: String, config: &PostProcessConfig) -> String {
     processed
 }
 
-pub(crate) fn finish_text(mut processed: String, config: &PostProcessConfig) -> String {
+pub(crate) fn finish_text(processed: String, config: &PostProcessConfig) -> String {
+    finish_text_with(processed, config, true)
+}
+
+/// Same cleanup as `finish_text`, without forcing terminal punctuation mid-speech.
+pub(crate) fn finish_live_text(processed: String, config: &PostProcessConfig) -> String {
+    finish_text_with(processed, config, false)
+}
+
+fn finish_text_with(
+    mut processed: String,
+    config: &PostProcessConfig,
+    terminal_punctuation: bool,
+) -> String {
     if !config.enabled {
         return processed;
     }
@@ -60,7 +73,7 @@ pub(crate) fn finish_text(mut processed: String, config: &PostProcessConfig) -> 
         processed = replace_phrase(&processed, from, to);
     }
 
-    if config.ensure_terminal_punctuation {
+    if terminal_punctuation && config.ensure_terminal_punctuation {
         processed = ensure_terminal_punctuation(processed);
     }
 
