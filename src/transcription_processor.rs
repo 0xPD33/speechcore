@@ -93,10 +93,53 @@ const PREVIEW_COMMIT_PAUSE_SECONDS: f32 = 0.45;
 /// Silence added after a chunk: models such as Parakeet drop a word that ends
 /// right at the end of the audio.
 const TAIL_PAD_SECONDS: f32 = 0.5;
+/// Upper bound on the ambient floor matched by `append_tail_pad`.
+const MAX_TAIL_PAD_RMS: f32 = 0.01;
 /// Audio kept before the first speech of a chunk; earlier silence is dropped.
 const LEAD_KEEP_SECONDS: f32 = 0.5;
 /// Audio kept after the last speech of a chunk; the silence after it is dropped.
 const TAIL_KEEP_SECONDS: f32 = 1.0;
+
+/// Appends `pad_samples` of quiet tail matching the chunk's ambient noise floor.
+/// Exact `0.0` silence creates a `-16.6` log-mel cliff in per-utterance CMVN
+/// models like Parakeet when the microphone has a non-zero noise floor.
+fn append_tail_pad(samples: &mut Vec<f32>, pad_samples: usize) {
+    if pad_samples == 0 {
+        return;
+    }
+    const FRAME: usize = 512;
+    let mut rms: Vec<f32> = samples
+        .chunks_exact(FRAME)
+        .map(|frame| {
+            let energy: f32 = frame.iter().map(|&x| x * x).sum();
+            (energy / FRAME as f32).sqrt()
+        })
+        .collect();
+    let floor_rms = if rms.is_empty() {
+        0.0
+    } else {
+        let idx = rms.len() / 10;
+        let (_, nth, _) = rms.select_nth_unstable_by(idx, f32::total_cmp);
+        (*nth).min(MAX_TAIL_PAD_RMS)
+    };
+    if floor_rms < 1e-6 {
+        samples.resize(samples.len() + pad_samples, 0.0);
+        return;
+    }
+    // Sum of two uniform [-1, 1) draws has variance 2/3, so scale by sqrt(1.5).
+    let scale = floor_rms * 1.5_f32.sqrt();
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_unit = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 40) as f32) * (2.0 / ((1u32 << 24) as f32)) - 1.0
+    };
+    samples.reserve(pad_samples);
+    for _ in 0..pad_samples {
+        samples.push((next_unit() + next_unit()) * scale);
+    }
+}
 
 /// Slice start inside `carry` after dropping excess leading silence before speech.
 fn speech_lead_start(speech: Option<&[Range<usize>]>, from: usize, lead_keep: usize) -> usize {
@@ -907,7 +950,7 @@ impl TranscriptionProcessor {
                 let mut chunk = Vec::with_capacity(tail - lead + pad);
                 chunk.extend_from_slice(&state.carry[lead..tail]);
                 state.carry.drain(..split);
-                chunk.resize(chunk.len() + pad, 0.0);
+                append_tail_pad(&mut chunk, pad);
                 let prompt = state
                     .texts
                     .last()
@@ -924,7 +967,7 @@ impl TranscriptionProcessor {
             let live = chunking && app_config.manual_mode_config.live_preview;
             if let Some(send) = preview.filter(|_| live) {
                 if let Some(text) =
-                    state.preview(backend, language, app_config, stats, segment.sample_rate)
+                    state.preview(backend, language, app_config, segment.sample_rate)
                 {
                     send(text);
                 }
@@ -1025,7 +1068,7 @@ impl TranscriptionProcessor {
                 let pad = seconds(TAIL_PAD_SECONDS);
                 let mut rest = Vec::with_capacity(keep - lead + pad);
                 rest.extend_from_slice(&state.carry[lead..keep]);
-                rest.resize(rest.len() + pad, 0.0);
+                append_tail_pad(&mut rest, pad);
                 let chunk = transcribe(rest, prompt.as_deref())?;
                 let start = state.drained;
                 state.add_chunk(start, keep, chunk, segment.sample_rate);
@@ -1220,10 +1263,12 @@ struct PreviewPass {
 struct Preview {
     /// No preview before this time, so a slow model keeps up with the audio.
     next_at: Option<Instant>,
+    /// Value of `ManualAssembly::drained` when preview state was last synced.
+    drained: usize,
     /// Session sample where the open preview audio starts (at or after `drained`).
     anchor: usize,
-    /// Raw text locked at pauses between `drained` and `anchor` when final
-    /// decoding differs from preview decoding (e.g. beam search on Stop).
+    /// Preview text locked at pauses between `drained` and `anchor`. Kept
+    /// preview-only so Stop transcribes the full unsplit chunk window.
     locked_raw: Vec<String>,
     /// Session sample where the previewed audio starts.
     open_start: usize,
@@ -1287,14 +1332,13 @@ impl ManualAssembly {
     }
 
     /// The session text so far, and the newest words that may still change.
-    /// Commits completed phrases at pauses so preview and final stay aligned
-    /// while keeping inference cost bounded on long recordings.
+    /// Locks completed phrases for preview only, so inference stays bounded
+    /// while the final transcript keeps the full unsplit chunk window.
     fn preview(
         &mut self,
         backend: &Arc<Mutex<Option<Arc<TranscriptionBackend>>>>,
         language: &str,
         app_config: &SpeechConfig,
-        stats: &Arc<Mutex<TranscriptionStats>>,
         sample_rate: usize,
     ) -> Option<(String, String)> {
         let started = Instant::now();
@@ -1305,9 +1349,10 @@ impl ManualAssembly {
         let seconds = |s: f32| (s as f64 * sample_rate as f64).round() as usize;
         let first = self.preview.next_at.is_none();
 
-        // A real chunk was committed externally: advance preview anchor to carry start.
-        if self.preview.anchor < self.drained {
+        // A real chunk was committed externally: drop preview locks and sync to carry start.
+        if self.preview.drained != self.drained {
             let had_slid = self.preview.open_start > self.preview.anchor;
+            self.preview.drained = self.drained;
             self.preview.anchor = self.drained;
             self.preview.locked_raw.clear();
             self.preview.open_start = self.drained;
@@ -1324,8 +1369,6 @@ impl ManualAssembly {
         // Force greedy decoding for interim previews; final transcription keeps beam_size.
         let mut preview_options = app_config.common_transcription_options.clone();
         preview_options.beam_size = 1;
-        let preview_matches_final = app_config.common_transcription_options.beam_size <= 1
-            || !backend_uses_beam_size(backend.backend_type());
 
         let len = self.carry.len();
         let anchor_in_carry = self.preview.anchor - self.drained;
@@ -1334,8 +1377,8 @@ impl ManualAssembly {
         let lead_keep = seconds(LEAD_KEEP_SECONDS);
         let tail_keep = seconds(TAIL_KEEP_SECONDS);
 
-        // Commit completed phrases at a VAD pause so preview cost stays bounded and
-        // greedy backends reuse the exact same phrase chunks at Stop.
+        // Lock completed phrases at a VAD pause for preview only so preview
+        // inference stays bounded without slicing the final chunk audio.
         let pause_commit = if len - anchor_in_carry >= commit_trigger {
             self.carry_speech.as_deref().and_then(|speech| {
                 let min_commit = anchor_in_carry + seconds(4.0);
@@ -1364,12 +1407,11 @@ impl ManualAssembly {
             None
         };
         if let Some((split, has_speech, lock_start, lock_end)) = pause_commit {
-            let lock_started = Instant::now();
             let lock_result = if has_speech {
                 let pad = seconds(TAIL_PAD_SECONDS);
                 let mut samples = Vec::with_capacity(lock_end - lock_start + pad);
                 samples.extend_from_slice(&self.carry[lock_start..lock_end]);
-                samples.resize(samples.len() + pad, 0.0);
+                append_tail_pad(&mut samples, pad);
                 let prompt = self
                     .preview
                     .locked_raw
@@ -1389,44 +1431,12 @@ impl ManualAssembly {
                 Ok(String::new())
             };
             if let Ok(raw) = lock_result {
-                let lock_secs = lock_started.elapsed().as_secs_f32();
-                if preview_matches_final && self.preview.anchor == self.drained {
-                    let start = self.drained;
-                    self.drained += split;
-                    if let Some(speech) = self.carry_speech.as_mut() {
-                        split_speech(speech, split);
-                    }
-                    self.carry.drain(..split);
-                    if has_speech {
-                        let duration = (lock_end - lock_start) as f32 / sample_rate as f32;
-                        if let Some(mut stats_lock) = stats.try_lock() {
-                            stats_lock.update(duration, lock_secs, lock_secs);
-                        }
-                        let text = post_processor::post_process_text(
-                            raw.clone(),
-                            &app_config.post_process_config,
-                        );
-                        self.add_chunk(
-                            start,
-                            split,
-                            ChunkText {
-                                raw,
-                                text,
-                                inference_secs: lock_secs,
-                            },
-                            sample_rate,
-                        );
-                    }
-                    self.preview.anchor = self.drained;
-                    self.preview.open_start = self.drained;
-                } else {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        self.preview.locked_raw.push(trimmed.to_string());
-                    }
-                    self.preview.anchor = self.drained + split;
-                    self.preview.open_start = self.preview.anchor;
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    self.preview.locked_raw.push(trimmed.to_string());
                 }
+                self.preview.anchor = self.drained + split;
+                self.preview.open_start = self.preview.anchor;
                 self.preview.last_speech_end = None;
                 self.preview.last_speech_samples = 0;
                 self.preview.last_pass_audio_end = None;
@@ -1502,7 +1512,7 @@ impl ManualAssembly {
             let pad = seconds(TAIL_PAD_SECONDS);
             let mut samples = Vec::with_capacity(preview_end - preview_start + pad);
             samples.extend_from_slice(&self.carry[preview_start..preview_end]);
-            samples.resize(samples.len() + pad, 0.0);
+            append_tail_pad(&mut samples, pad);
             let prompt = self
                 .preview
                 .locked_raw

@@ -102,7 +102,7 @@ impl GraniteBackend {
         BackendCapabilities {
             name: "granite-speech-5.0-470m-turboctc",
             max_audio_duration: None,
-            chunk_duration: 30.0,
+            chunk_duration: 60.0,
             supported_languages: Some(SUPPORTED_LANGUAGES.iter().map(|s| s.to_string()).collect()),
             supports_streaming: false,
             gpu_available: backend_has_gpu_support(BackendType::Granite) && self.config.gpu_enabled,
