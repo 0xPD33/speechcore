@@ -124,6 +124,12 @@ impl AudioCapture {
             recording,
             transcription_stats,
         });
+        // Initialize PortAudio once up front so the first recording press does
+        // not run ALSA device enumeration (which wakes a suspended GPU HDA
+        // controller). If no device is ready yet, start_recording retries.
+        if let Err(e) = self.initialize_audio() {
+            tracing::warn!("Deferred PortAudio initialization: {}", e);
+        }
         Ok(())
     }
 
@@ -208,20 +214,33 @@ impl AudioCapture {
 
     /// Starts the PortAudio stream when recording begins.
     ///
-    /// The device is always rebuilt first rather than reusing the stream from
-    /// the previous session. If the device went away while we were idle — audio
-    /// server restart, mic unplugged, suspend — `Pa_StartStream` on the stale
-    /// stream logs an ALSA failure and then blocks forever, wedging every task
-    /// that later wants the capture lock. Nothing exposes whether a stream has
-    /// gone stale, so the only safe move is not to keep one. Reopening costs
-    /// ~20 ms, and it means a changed default input device is picked up
-    /// without restarting the application.
+    /// Reopens the input stream on the existing PortAudio handle instead of
+    /// calling `Pa_Terminate` / `Pa_Initialize` on every press. Reopening the
+    /// stream avoids stale streams across suspend and picks up PipeWire
+    /// default-device switches, while avoiding ALSA full-card probes that wake
+    /// suspended GPU HDMI audio controllers (~2.5s stall on hybrid laptops).
+    /// Falls back to a full PortAudio reinitialize only if opening or starting
+    /// fails.
     pub fn start_recording(&mut self) -> Result<(), anyhow::Error> {
         self.wants_stream = true;
-        self.reopen()?;
-        self.try_start_stream()?;
+        self.open_or_reopen()?;
         self.callback_seen = None;
         Ok(())
+    }
+
+    fn open_or_reopen(&mut self) -> Result<(), anyhow::Error> {
+        self.close_stream();
+        match self.open_stream().and_then(|()| self.try_start_stream()) {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                tracing::warn!(
+                    "Failed to open audio stream with cached PortAudio ({}); reinitializing",
+                    first_err
+                );
+                self.reopen()?;
+                self.try_start_stream()
+            }
+        }
     }
 
     fn try_start_stream(&mut self) -> Result<(), anyhow::Error> {
@@ -245,7 +264,7 @@ impl AudioCapture {
     /// full terminate/initialize cycle. Reopening just the stream is not
     /// enough — dropping the `PortAudio` handle is what terminates it.
     fn reopen(&mut self) -> Result<(), anyhow::Error> {
-        self.close_stream();
+        self.reset_portaudio();
         tracing::debug!("Reopening audio input stream");
         self.open_stream()
     }
@@ -325,13 +344,12 @@ impl AudioCapture {
     /// This closes the stream and releases resources
     pub fn stop(&mut self) {
         self.wants_stream = false;
-        self.close_stream();
+        self.reset_portaudio();
         // Dropped last: it holds the sample channel open.
         self.stream_params = None;
     }
 
-    /// Tears down the stream and the PortAudio instance, keeping the
-    /// parameters needed to build them again.
+    /// Closes the active input stream while keeping the PortAudio handle alive.
     ///
     /// Always Pa_AbortStream: Pa_StopStream waits for the stream to drain and
     /// blocks forever when the device is already gone.
@@ -345,12 +363,17 @@ impl AudioCapture {
             }
             tracing::debug!("Audio stream closed");
         }
+        self.pa_stream = None;
+        self.callback_seen = None;
+    }
+
+    /// Tears down both the stream and the PortAudio instance (`Pa_Terminate`).
+    fn reset_portaudio(&mut self) {
+        self.close_stream();
         // Order matters: the stream must drop before the PortAudio handle that
         // owns it, and dropping that handle is what calls Pa_Terminate.
-        self.pa_stream = None;
         self.pa = None;
         self.input_settings = None;
-        self.callback_seen = None;
     }
 }
 
