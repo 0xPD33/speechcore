@@ -5,7 +5,9 @@
 
 use crate::backend::onnx_utils::{load_session, ExecutionProviderPreference, OnnxSessionOptions};
 use crate::backend::traits::TranscriptionError;
-use crate::backend::{backend_has_gpu_support, BackendCapabilities, BackendConfig, BackendType};
+use crate::backend::{
+    backend_has_gpu_support, BackendCapabilities, BackendConfig, BackendType, ManualAudioPolicy,
+};
 use crate::config::CommonTranscriptionOptions;
 use anyhow::{Context, Result};
 use ort::session::Session;
@@ -106,6 +108,7 @@ impl GraniteBackend {
             supported_languages: Some(SUPPORTED_LANGUAGES.iter().map(|s| s.to_string()).collect()),
             supports_streaming: false,
             gpu_available: backend_has_gpu_support(BackendType::Granite) && self.config.gpu_enabled,
+            manual_audio_policy: ManualAudioPolicy::cmvn_ctc(),
         }
     }
 

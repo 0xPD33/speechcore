@@ -4,7 +4,7 @@
 //! instead of CTranslate2.
 
 use super::traits::TranscriptionError;
-use super::{BackendCapabilities, BackendConfig};
+use super::{BackendCapabilities, BackendConfig, ManualAudioPolicy};
 use parking_lot::Mutex;
 use std::path::Path;
 use whisper_rs::{
@@ -80,6 +80,7 @@ impl WhisperCppBackend {
             supported_languages: None, // Supports all Whisper languages
             supports_streaming: false, // Standard whisper.cpp doesn't stream
             gpu_available: self.config.gpu_enabled,
+            manual_audio_policy: ManualAudioPolicy::whisper(),
         }
     }
 
@@ -100,7 +101,7 @@ impl WhisperCppBackend {
         language: &str,
         common_options: &crate::config::CommonTranscriptionOptions,
         options: &crate::config::WhisperCppOptions,
-        sample_rate: usize,
+        _sample_rate: usize,
     ) -> Result<String, TranscriptionError> {
         // Lock the reusable state (eliminates per-transcription allocation overhead)
         let mut state = self.state.lock();
@@ -146,23 +147,10 @@ impl WhisperCppBackend {
         params.set_logprob_thold(crate::config::WHISPER_LOGPROB_THOLD);
         params.set_no_speech_thold(crate::config::WHISPER_NO_SPEECH_THOLD);
 
-        // Adaptive segmentation: Use single_segment for short audio (<=30s), multi-segment for longer
-        // The Whisper model was trained on 30-second chunks, so longer audio benefits from chunking
-        const SEGMENT_THRESHOLD_SECONDS: usize = 30;
-        let use_single_segment = samples.len() <= SEGMENT_THRESHOLD_SECONDS * sample_rate;
-
-        params.set_single_segment(use_single_segment);
-        // Single-segment mode returns one block and does not use timestamps.
-        params.set_no_timestamps(use_single_segment);
-
-        if !use_single_segment {
-            let audio_duration_secs = samples.len() as f32 / sample_rate.max(1) as f32;
-            tracing::info!(
-                "Using multi-segment transcription for {:.1}s audio (threshold: {}s)",
-                audio_duration_secs,
-                SEGMENT_THRESHOLD_SECONDS
-            );
-        }
+        // Keep multi-segment decoding enabled even under 30 s: single_segment(true)
+        // stops at the first EOT token and can drop everything after a mid-utterance pause.
+        params.set_single_segment(false);
+        params.set_no_timestamps(false);
 
         // Note: repetition_penalty not supported by whisper-rs
         // whisper.cpp has built-in repetition handling, so this is okay
@@ -235,6 +223,7 @@ mod tests {
             supported_languages: None,
             supports_streaming: false,
             gpu_available: config.gpu_enabled,
+            manual_audio_policy: ManualAudioPolicy::whisper(),
         };
 
         assert_eq!(caps.name, "whisper.cpp");

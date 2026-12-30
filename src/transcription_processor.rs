@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::backend::TranscriptionBackend;
+use crate::backend::{ManualAudioPolicy, TailPadMode, TranscriptionBackend};
 use crate::config::SpeechConfig;
 use crate::post_processor;
 use crate::real_time_transcriber::{ChunkRecord, SessionRecord};
@@ -88,17 +88,37 @@ const PREVIEW_MAX_SECONDS: f32 = 16.0;
 const PREVIEW_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(2);
 /// Shortest pause that a chunk may be cut at.
 const MIN_PAUSE_SECONDS: f32 = 0.3;
+/// Shorter pause fallback used right before a forced hard cut at max chunk length.
+const FALLBACK_PAUSE_SECONDS: f32 = 0.15;
 /// Preferred pause length for committing a preview span into a real chunk.
 const PREVIEW_COMMIT_PAUSE_SECONDS: f32 = 0.45;
-/// Silence added after a chunk: models such as Parakeet drop a word that ends
-/// right at the end of the audio.
+/// Silence added after a chunk by default when no backend is loaded.
 const TAIL_PAD_SECONDS: f32 = 0.5;
 /// Upper bound on the ambient floor matched by `append_tail_pad`.
 const MAX_TAIL_PAD_RMS: f32 = 0.01;
-/// Audio kept before the first speech of a chunk; earlier silence is dropped.
-const LEAD_KEEP_SECONDS: f32 = 0.5;
-/// Audio kept after the last speech of a chunk; the silence after it is dropped.
-const TAIL_KEEP_SECONDS: f32 = 1.0;
+
+fn append_policy_tail_pad(samples: &mut Vec<f32>, mode: TailPadMode, sample_rate: usize) {
+    let seconds = |s: f32| (s as f64 * sample_rate as f64).round() as usize;
+    match mode {
+        TailPadMode::None => {}
+        TailPadMode::AmbientFloor { seconds: secs } => {
+            append_tail_pad(samples, seconds(secs));
+        }
+        TailPadMode::Zeros { seconds: secs } => {
+            let pad = seconds(secs);
+            if pad > 0 {
+                samples.resize(samples.len() + pad, 0.0);
+            }
+        }
+    }
+}
+
+fn tail_pad_seconds(mode: TailPadMode) -> f32 {
+    match mode {
+        TailPadMode::None => 0.0,
+        TailPadMode::AmbientFloor { seconds } | TailPadMode::Zeros { seconds } => seconds,
+    }
+}
 
 /// Appends `pad_samples` of quiet tail matching the chunk's ambient noise floor.
 /// Exact `0.0` silence creates a `-16.6` log-mel cliff in per-utterance CMVN
@@ -432,9 +452,10 @@ impl TranscriptionProcessor {
                     }
 
                     let raw = transcription.clone();
-                    let processed_transcription = post_processor::post_process_text(
+                    let processed_transcription = post_processor::post_process_text_for_language(
                         transcription,
                         &app_config.post_process_config,
+                        language,
                     );
 
                     {
@@ -515,6 +536,7 @@ impl TranscriptionProcessor {
                     &audio_visualization_data,
                     &backend_status,
                     preview,
+                    None,
                 )
             } else {
                 Self::transcribe_segment(
@@ -625,9 +647,11 @@ impl TranscriptionProcessor {
                         let partial =
                             tokio::task::spawn_blocking(move || b.stream_push(&samples)).await;
                         if let Ok(Ok(raw)) = partial {
-                            let text = post_processor::finish_live_text(
+                            let lang = language.read().clone();
+                            let text = post_processor::finish_live_text_for_language(
                                 post_processor::clean_chunk(raw, &app_config.post_process_config),
                                 &app_config.post_process_config,
+                                &lang,
                             );
                             if !text.is_empty() {
                                 let _ = transcript_tx.send(TranscriptionMessage {
@@ -648,9 +672,11 @@ impl TranscriptionProcessor {
                         let final_partial =
                             tokio::task::spawn_blocking(move || b.stream_finish()).await;
                         if let Ok(Ok(raw)) = final_partial {
-                            let text = post_processor::finish_live_text(
+                            let lang = language.read().clone();
+                            let text = post_processor::finish_live_text_for_language(
                                 post_processor::clean_chunk(raw, &app_config.post_process_config),
                                 &app_config.post_process_config,
+                                &lang,
                             );
                             if !text.is_empty() {
                                 // Interim only; the segment path emits the committed final.
@@ -802,6 +828,7 @@ impl TranscriptionProcessor {
         audio_visualization_data: &Arc<RwLock<AudioVisualizationData>>,
         backend_status: &RwLock<BackendStatus>,
         preview: Option<impl Fn((String, String))>,
+        policy_override: Option<ManualAudioPolicy>,
     ) -> Option<(String, Option<SessionRecord>)> {
         let mut guard = assembly.lock();
         // Sessions arrive in order, so another session's assembly belongs to a
@@ -852,6 +879,13 @@ impl TranscriptionProcessor {
             _ => None,
         };
 
+        let policy = policy_override.unwrap_or_else(|| {
+            backend
+                .lock()
+                .as_ref()
+                .map(|b| b.capabilities().manual_audio_policy)
+                .unwrap_or_else(ManualAudioPolicy::legacy_global)
+        });
         let chunking = !app_config.manual_mode_config.disable_chunking;
         let transcribe = |samples: Vec<f32>, prompt: Option<&str>| {
             let duration = samples.len() as f64 / segment.sample_rate as f64;
@@ -909,38 +943,58 @@ impl TranscriptionProcessor {
                     Some(pause) => pause,
                     // No pause yet: wait for more audio until the backend limit.
                     None if len < max_chunk_samples + min_chunk_samples => break,
-                    // At the limit: the latest natural pause within it, else a hard cut.
+                    // At the limit: the latest natural pause within it, else a shorter
+                    // 150 ms dip before falling back to a hard cut.
                     None => pauses
                         .iter()
                         .copied()
                         .filter(|&pause| pause > min_chunk_samples && pause <= max_chunk_samples)
                         .max()
+                        .or_else(|| {
+                            state.carry_speech.as_deref().and_then(|speech| {
+                                pause_points(
+                                    speech,
+                                    len.min(max_chunk_samples),
+                                    seconds(FALLBACK_PAUSE_SECONDS),
+                                )
+                                .into_iter()
+                                .filter(|&pause| {
+                                    pause > min_chunk_samples && pause <= max_chunk_samples
+                                })
+                                .max()
+                            })
+                        })
                         .unwrap_or(max_chunk_samples),
                 };
-                let lead_keep = seconds(LEAD_KEEP_SECONDS);
-                let tail_keep = seconds(TAIL_KEEP_SECONDS);
-                let lead =
-                    speech_lead_start(state.carry_speech.as_deref(), 0, lead_keep).min(split);
-                let tail = state
-                    .carry_speech
-                    .as_deref()
-                    .and_then(|speech| {
-                        speech
-                            .iter()
-                            .filter(|r| r.start < split)
-                            .map(|r| r.end.min(split))
-                            .max()
-                    })
-                    .map_or(split, |last_end| (last_end + tail_keep).min(split))
-                    .max(lead);
+                let (lead, tail) = if policy.trim_silence {
+                    let lead_keep = seconds(policy.lead_keep_secs);
+                    let tail_keep = seconds(policy.tail_keep_secs);
+                    let lead =
+                        speech_lead_start(state.carry_speech.as_deref(), 0, lead_keep).min(split);
+                    let tail = state
+                        .carry_speech
+                        .as_deref()
+                        .and_then(|speech| {
+                            speech
+                                .iter()
+                                .filter(|r| r.start < split)
+                                .map(|r| r.end.min(split))
+                                .max()
+                        })
+                        .map_or(split, |last_end| (last_end + tail_keep).min(split))
+                        .max(lead);
+                    (lead, tail)
+                } else {
+                    (0, split)
+                };
                 let start = state.drained;
                 state.drained += split;
                 let speech = state
                     .carry_speech
                     .as_mut()
                     .map(|speech| split_speech(speech, split));
-                // Silence makes models write "Thank you." or "[BLANK_AUDIO]".
-                if speech == Some(0) {
+                // Whisper-class models hallucinate "Thank you." on pure silence.
+                if policy.skip_silent_chunks && speech == Some(0) {
                     state.carry.drain(..split);
                     tracing::info!(
                         "Skipping a silent chunk of {:.1}s",
@@ -948,11 +1002,11 @@ impl TranscriptionProcessor {
                     );
                     continue;
                 }
-                let pad = seconds(TAIL_PAD_SECONDS);
+                let pad = seconds(tail_pad_seconds(policy.tail_pad));
                 let mut chunk = Vec::with_capacity(tail - lead + pad);
                 chunk.extend_from_slice(&state.carry[lead..tail]);
                 state.carry.drain(..split);
-                append_tail_pad(&mut chunk, pad);
+                append_policy_tail_pad(&mut chunk, policy.tail_pad, segment.sample_rate);
                 let prompt = state
                     .texts
                     .last()
@@ -969,7 +1023,7 @@ impl TranscriptionProcessor {
             let live = chunking && app_config.manual_mode_config.live_preview;
             if let Some(send) = preview.filter(|_| live) {
                 if let Some(text) =
-                    state.preview(backend, language, app_config, segment.sample_rate)
+                    state.preview(backend, language, app_config, segment.sample_rate, policy)
                 {
                     send(text);
                 }
@@ -979,9 +1033,8 @@ impl TranscriptionProcessor {
 
         let mut state = guard.take()?;
         drop(guard);
-        let lead_keep = seconds(LEAD_KEEP_SECONDS);
         let (lead, keep) = match state.carry_speech.as_deref() {
-            Some([]) if !state.carry.is_empty() => {
+            Some([]) if policy.skip_silent_chunks && !state.carry.is_empty() => {
                 tracing::info!(
                     "Skipping a silent rest of {:.1}s",
                     state.carry.len() as f64 / segment.sample_rate as f64
@@ -989,16 +1042,16 @@ impl TranscriptionProcessor {
                 state.carry.clear();
                 (0, 0)
             }
-            Some([first, ..]) => {
+            Some([first, ..]) if policy.trim_silence => {
+                let lead_keep = seconds(policy.lead_keep_secs);
+                let tail_keep = seconds(policy.tail_keep_secs);
                 let last_end = state
                     .carry_speech
                     .as_deref()
                     .and_then(|s| s.last())
                     .map_or(state.carry.len(), |r| r.end);
                 let lead = first.start.saturating_sub(lead_keep).min(state.carry.len());
-                let keep = (last_end + seconds(TAIL_KEEP_SECONDS))
-                    .min(state.carry.len())
-                    .max(lead);
+                let keep = (last_end + tail_keep).min(state.carry.len()).max(lead);
                 (lead, keep)
             }
             _ => (0, state.carry.len()),
@@ -1016,8 +1069,11 @@ impl TranscriptionProcessor {
                     (Some(pass), Some(backend_type), Some((last_end, speech_samples))) => {
                         let greedy_matches = app_config.common_transcription_options.beam_size <= 1
                             || !backend_uses_beam_size(backend_type);
-                        let tail_settled =
-                            pass.audio_end == keep || pass.audio_end >= last_end + settle_tail;
+                        let tail_settled = if policy.strict_preview_reuse {
+                            pass.audio_end == keep
+                        } else {
+                            pass.audio_end == keep || pass.audio_end >= last_end + settle_tail
+                        };
                         greedy_matches
                             && pass.backend_type == backend_type
                             && pass.language == language
@@ -1067,10 +1123,10 @@ impl TranscriptionProcessor {
                     .last()
                     .filter(|_| chunking)
                     .map(|text| extract_prompt_context(text, PROMPT_CONTEXT_WORDS));
-                let pad = seconds(TAIL_PAD_SECONDS);
+                let pad = seconds(tail_pad_seconds(policy.tail_pad));
                 let mut rest = Vec::with_capacity(keep - lead + pad);
                 rest.extend_from_slice(&state.carry[lead..keep]);
-                append_tail_pad(&mut rest, pad);
+                append_policy_tail_pad(&mut rest, policy.tail_pad, segment.sample_rate);
                 let chunk = transcribe(rest, prompt.as_deref())?;
                 let start = state.drained;
                 state.add_chunk(start, keep, chunk, segment.sample_rate);
@@ -1091,7 +1147,7 @@ impl TranscriptionProcessor {
             .map(|raw| post_processor::clean_chunk(raw, config))
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>();
-        let text = post_processor::finish_text(chunks.join(" "), config);
+        let text = post_processor::finish_text_for_language(chunks.join(" "), config, language);
         Some((text, record))
     }
 
@@ -1309,6 +1365,7 @@ impl ManualAssembly {
         &self,
         open_raw: &str,
         config: &crate::config::PostProcessConfig,
+        language: &str,
     ) -> (usize, Vec<String>) {
         let mut chunks: Vec<String> = self
             .raw_chunks
@@ -1320,7 +1377,7 @@ impl ManualAssembly {
         let prefix_words: Vec<String> = if chunks.is_empty() {
             Vec::new()
         } else {
-            post_processor::finish_live_text(chunks.join(" "), config)
+            post_processor::finish_live_text_for_language(chunks.join(" "), config, language)
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect()
@@ -1329,10 +1386,11 @@ impl ManualAssembly {
         if !open_clean.is_empty() {
             chunks.push(open_clean);
         }
-        let words: Vec<String> = post_processor::finish_live_text(chunks.join(" "), config)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
+        let words: Vec<String> =
+            post_processor::finish_live_text_for_language(chunks.join(" "), config, language)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
         let committed_len = prefix_words
             .iter()
             .zip(&words)
@@ -1350,6 +1408,7 @@ impl ManualAssembly {
         language: &str,
         app_config: &SpeechConfig,
         sample_rate: usize,
+        policy: ManualAudioPolicy,
     ) -> Option<(String, String)> {
         let started = Instant::now();
         if self.preview.off || self.preview.next_at.is_some_and(|at| started < at) {
@@ -1384,8 +1443,8 @@ impl ManualAssembly {
         let anchor_in_carry = self.preview.anchor - self.drained;
         let min_tail = seconds(PREVIEW_MIN_TAIL_SECONDS);
         let commit_trigger = seconds(PREVIEW_COMMIT_SECONDS) + min_tail;
-        let lead_keep = seconds(LEAD_KEEP_SECONDS);
-        let tail_keep = seconds(TAIL_KEEP_SECONDS);
+        let lead_keep = seconds(policy.lead_keep_secs);
+        let tail_keep = seconds(policy.tail_keep_secs);
 
         // Lock completed phrases at a VAD pause for preview only so preview
         // inference stays bounded without slicing the final chunk audio.
@@ -1401,16 +1460,22 @@ impl ManualAssembly {
                 };
                 let split = find_pause(PREVIEW_COMMIT_PAUSE_SECONDS)
                     .or_else(|| find_pause(MIN_PAUSE_SECONDS))?;
-                let has_speech = speech_in(speech, &(anchor_in_carry..split)) >= seconds(0.1);
-                let lock_start =
-                    speech_lead_start(Some(speech), anchor_in_carry, lead_keep).min(split);
-                let lock_end = speech
-                    .iter()
-                    .filter(|r| r.start < split && r.end > anchor_in_carry)
-                    .map(|r| r.end.min(split))
-                    .max()
-                    .map_or(split, |last_end| (last_end + tail_keep).min(split))
-                    .max(lock_start);
+                let has_speech = !policy.skip_silent_chunks
+                    || speech_in(speech, &(anchor_in_carry..split)) >= seconds(0.1);
+                let (lock_start, lock_end) = if policy.trim_silence {
+                    let lock_start =
+                        speech_lead_start(Some(speech), anchor_in_carry, lead_keep).min(split);
+                    let lock_end = speech
+                        .iter()
+                        .filter(|r| r.start < split && r.end > anchor_in_carry)
+                        .map(|r| r.end.min(split))
+                        .max()
+                        .map_or(split, |last_end| (last_end + tail_keep).min(split))
+                        .max(lock_start);
+                    (lock_start, lock_end)
+                } else {
+                    (anchor_in_carry, split)
+                };
                 Some((split, has_speech, lock_start, lock_end))
             })
         } else {
@@ -1418,10 +1483,10 @@ impl ManualAssembly {
         };
         if let Some((split, has_speech, lock_start, lock_end)) = pause_commit {
             let lock_result = if has_speech {
-                let pad = seconds(TAIL_PAD_SECONDS);
+                let pad = seconds(tail_pad_seconds(policy.tail_pad));
                 let mut samples = Vec::with_capacity(lock_end - lock_start + pad);
                 samples.extend_from_slice(&self.carry[lock_start..lock_end]);
-                append_tail_pad(&mut samples, pad);
+                append_policy_tail_pad(&mut samples, policy.tail_pad, sample_rate);
                 let prompt = self
                     .preview
                     .locked_raw
@@ -1506,23 +1571,30 @@ impl ManualAssembly {
         self.preview.last_locked_len = self.preview.locked_raw.len();
 
         let pass_started = Instant::now();
-        let heard = self
-            .carry_speech
-            .as_deref()
-            .is_none_or(|speech| speech_in(speech, &(from..len)) >= seconds(0.1));
-        let open_raw = if heard {
-            let preview_start = speech_lead_start(self.carry_speech.as_deref(), from, lead_keep);
-            let preview_end = self
+        let heard = !policy.skip_silent_chunks
+            || self
                 .carry_speech
                 .as_deref()
-                .and_then(|speech| speech.last())
-                .map(|last| (last.end + tail_keep).min(len))
-                .unwrap_or(len)
-                .max(preview_start);
-            let pad = seconds(TAIL_PAD_SECONDS);
+                .is_none_or(|speech| speech_in(speech, &(from..len)) >= seconds(0.1));
+        let open_raw = if heard {
+            let (preview_start, preview_end) = if policy.trim_silence {
+                let preview_start =
+                    speech_lead_start(self.carry_speech.as_deref(), from, lead_keep);
+                let preview_end = self
+                    .carry_speech
+                    .as_deref()
+                    .and_then(|speech| speech.last())
+                    .map(|last| (last.end + tail_keep).min(len))
+                    .unwrap_or(len)
+                    .max(preview_start);
+                (preview_start, preview_end)
+            } else {
+                (from, len)
+            };
+            let pad = seconds(tail_pad_seconds(policy.tail_pad));
             let mut samples = Vec::with_capacity(preview_end - preview_start + pad);
             samples.extend_from_slice(&self.carry[preview_start..preview_end]);
-            append_tail_pad(&mut samples, pad);
+            append_policy_tail_pad(&mut samples, policy.tail_pad, sample_rate);
             let prompt = self
                 .preview
                 .locked_raw
@@ -1542,9 +1614,10 @@ impl ManualAssembly {
                     let inference_secs = pass_started.elapsed().as_secs_f32();
                     self.preview.last_pass_audio_end = Some(preview_end);
                     if from == 0 && self.preview.anchor == self.drained {
-                        let processed = post_processor::post_process_text(
+                        let processed = post_processor::post_process_text_for_language(
                             raw.clone(),
                             &app_config.post_process_config,
+                            language,
                         );
                         self.preview.last_pass = Some(PreviewPass {
                             raw: raw.clone(),
@@ -1586,7 +1659,7 @@ impl ManualAssembly {
         }
 
         let (committed_len, words) =
-            self.format_preview(&open_raw, &app_config.post_process_config);
+            self.format_preview(&open_raw, &app_config.post_process_config, language);
         let tentative_words: Vec<&str> = if words.is_empty() {
             self.preview.stable.clear();
             Vec::new()
@@ -1774,5 +1847,149 @@ impl Recording {
                 .map(|speech| speech.iter().map(|r| (at(r.start), at(r.end))).collect()),
             chunks: self.chunks,
         }
+    }
+}
+
+/// Result of replaying a recording through the real manual-mode pipeline.
+#[derive(Debug, Clone)]
+pub struct ManualPipelineEvalResult {
+    /// Final post-processed transcript.
+    pub text: String,
+    /// Detailed session record (chunks, raw texts, VAD speech ranges).
+    pub record: Option<SessionRecord>,
+    /// Live preview updates emitted while simulated parts arrived.
+    pub preview_updates: Vec<(String, String)>,
+    /// Wall time for the entire simulated session (VAD + parts + Stop).
+    pub total_secs: f32,
+    /// Wall time spent specifically in the final Stop flush.
+    pub stop_latency_secs: f32,
+}
+
+/// Replays mono 16 kHz PCM audio through the exact manual-mode pipeline
+/// (`SileroVad::speech_frames` + 320 ms manual parts + `ManualAssembly` +
+/// optional live preview + post-processing).
+///
+/// Pass `policy_override = Some(ManualAudioPolicy::legacy_global())` to A/B
+/// compare the legacy global pipeline against a backend's adaptive policy on
+/// identical audio and model weights.
+pub fn replay_manual_session(
+    backend: Arc<TranscriptionBackend>,
+    vad: &mut crate::silero_audio_processor::SileroVad,
+    samples: &[f32],
+    sample_rate: usize,
+    language: &str,
+    config: &SpeechConfig,
+    policy_override: Option<ManualAudioPolicy>,
+) -> ManualPipelineEvalResult {
+    const PART_SAMPLES: usize = 5120;
+    const CAPTURE_BUFFER: usize = 1024;
+    const VAD_FRAME: usize = 512;
+
+    let started = Instant::now();
+    vad.reset();
+
+    let mut eval_config = config.clone();
+    eval_config.manual_mode_config.record_sessions = true;
+
+    let backend_slot = Arc::new(Mutex::new(Some(backend)));
+    let stats = Arc::new(Mutex::new(TranscriptionStats::new()));
+    let viz = Arc::new(RwLock::new(AudioVisualizationData::with_capacity(
+        CAPTURE_BUFFER,
+    )));
+    let status = Arc::new(RwLock::new(BackendStatus::new(
+        String::new(),
+        eval_config.general_config.model.clone(),
+    )));
+    let assembly: Mutex<Option<ManualAssembly>> = Mutex::new(None);
+    let preview_updates = Mutex::new(Vec::<(String, String)>::new());
+
+    let mut vad_ranges: Vec<Range<usize>> = Vec::new();
+    let mut vad_frames_done: usize = 0;
+    let mut part_start: usize = 0;
+    let mut offset: usize = 0;
+
+    let mut feed_part =
+        |part_samples: &[f32], partial: bool| -> Option<(String, Option<SessionRecord>)> {
+            for chunk in part_samples.chunks(CAPTURE_BUFFER) {
+                if let Ok(frames) = vad.speech_frames(chunk) {
+                    let base = vad_frames_done * VAD_FRAME;
+                    for (i, &speaking) in frames.iter().enumerate() {
+                        if speaking {
+                            let range = base + i * VAD_FRAME..base + (i + 1) * VAD_FRAME;
+                            match vad_ranges.last_mut() {
+                                Some(last) if last.end == range.start => last.end = range.end,
+                                _ => vad_ranges.push(range),
+                            }
+                        }
+                    }
+                    vad_frames_done += frames.len();
+                }
+            }
+
+            let start = part_start;
+            let end = start + part_samples.len();
+            part_start = end;
+            let mut part_speech = Vec::new();
+            vad_ranges.retain_mut(|range| {
+                if range.start < end {
+                    part_speech.push(range.start.max(start) - start..range.end.min(end) - start);
+                }
+                range.start = range.start.max(end);
+                range.end > end
+            });
+
+            // Simulate 320 ms elapsed between parts so offline replay exercises live preview
+            // cadence without wall-clock sleeps.
+            if partial && eval_config.manual_mode_config.live_preview {
+                if let Some(state) = assembly.lock().as_mut() {
+                    if state.preview.next_at.is_some() {
+                        state.preview.next_at = Some(Instant::now());
+                    }
+                }
+            }
+
+            let seg = AudioSegment {
+                samples: part_samples.to_vec(),
+                start_time: 0.0,
+                end_time: part_samples.len() as f64 / sample_rate as f64,
+                sample_rate,
+                session_id: Some("eval".to_string()),
+                is_manual: true,
+                partial,
+                speech: Some(part_speech),
+            };
+            let preview_cb = eval_config.manual_mode_config.live_preview.then_some(|u| {
+                preview_updates.lock().push(u);
+            });
+            TranscriptionProcessor::process_manual_part(
+                &assembly,
+                seg,
+                &backend_slot,
+                language,
+                &eval_config,
+                &stats,
+                &viz,
+                &status,
+                preview_cb,
+                policy_override,
+            )
+        };
+
+    while offset + PART_SAMPLES <= samples.len() {
+        feed_part(&samples[offset..offset + PART_SAMPLES], true);
+        offset += PART_SAMPLES;
+    }
+
+    let stop_started = Instant::now();
+    let final_res = feed_part(&samples[offset..], false);
+    let stop_latency_secs = stop_started.elapsed().as_secs_f32();
+    let (text, record) = final_res.unwrap_or_else(|| (String::new(), None));
+
+    ManualPipelineEvalResult {
+        text,
+        record,
+        preview_updates: preview_updates.into_inner(),
+        total_secs: started.elapsed().as_secs_f32(),
+        stop_latency_secs,
     }
 }

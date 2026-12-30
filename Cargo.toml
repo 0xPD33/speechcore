@@ -38,11 +38,16 @@ tracing = "0.1"
 
 [dev-dependencies]
 hound = "3.5"
+serde_json = "1.0"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 [[example]]
 name = "manual_session"
 required-features = ["runtime", "backend-whisper-cpp"]
+
+[[example]]
+name = "ab_eval"
+required-features = ["runtime"]
 
 [features]
 default = []

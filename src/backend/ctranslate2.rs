@@ -3,7 +3,9 @@
 //! Wraps the existing ct2rs::Whisper implementation with the unified backend interface.
 
 use super::traits::TranscriptionError;
-use super::{BackendCapabilities, BackendConfig, BackendType, QuantizationLevel};
+use super::{
+    BackendCapabilities, BackendConfig, BackendType, ManualAudioPolicy, QuantizationLevel,
+};
 use ct2rs::{ComputeType, Config, Device, Whisper};
 use std::path::Path;
 
@@ -79,6 +81,7 @@ impl CT2Backend {
             supported_languages: None, // Supports all Whisper languages
             supports_streaming: false, // CT2 doesn't support streaming
             gpu_available: self.config.gpu_enabled,
+            manual_audio_policy: ManualAudioPolicy::whisper(),
         }
     }
 

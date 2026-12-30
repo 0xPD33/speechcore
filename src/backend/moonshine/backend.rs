@@ -6,7 +6,9 @@ use crate::backend::moonshine::streaming::{
 };
 use crate::backend::moonshine::tokenizer::MoonshineTokenizer;
 use crate::backend::onnx_utils::OnnxSessionOptions;
-use crate::backend::{traits::TranscriptionError, BackendCapabilities, BackendConfig};
+use crate::backend::{
+    traits::TranscriptionError, BackendCapabilities, BackendConfig, ManualAudioPolicy,
+};
 use crate::config::{CommonTranscriptionOptions, MoonshineOptions};
 use ndarray::{Array1, Array2, ArrayD, Axis, IxDyn};
 use ort::session::{SessionInputValue, SessionInputs};
@@ -100,6 +102,7 @@ impl MoonshineBackend {
             gpu_available: crate::backend::backend_has_gpu_support(
                 crate::backend::BackendType::Moonshine,
             ) && self.config.gpu_enabled,
+            manual_audio_policy: ManualAudioPolicy::streaming_rnnt(),
         }
     }
 

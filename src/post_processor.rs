@@ -10,7 +10,19 @@ use crate::config::PostProcessConfig;
 /// Applies configured cleaning rules to remove dashes and normalize whitespace
 /// based on the provided configuration.
 pub fn post_process_text(text: String, config: &PostProcessConfig) -> String {
-    finish_text(clean_chunk(text, config), config)
+    post_process_text_for_language(text, config, "en")
+}
+
+/// Language-aware variant of [`post_process_text`].
+///
+/// Keeps `"um"` outside explicit English sessions so real words in German
+/// (`"um 8 Uhr"`, `"um zu"`) and Portuguese (`"um dia"`) are not removed.
+pub fn post_process_text_for_language(
+    text: String,
+    config: &PostProcessConfig,
+    language: &str,
+) -> String {
+    finish_text_for_language(clean_chunk(text, config), config, language)
 }
 
 pub(crate) fn clean_chunk(text: String, config: &PostProcessConfig) -> String {
@@ -31,27 +43,36 @@ pub(crate) fn clean_chunk(text: String, config: &PostProcessConfig) -> String {
     processed
 }
 
-pub(crate) fn finish_text(processed: String, config: &PostProcessConfig) -> String {
-    finish_text_with(processed, config, true)
+pub(crate) fn finish_text_for_language(
+    processed: String,
+    config: &PostProcessConfig,
+    language: &str,
+) -> String {
+    finish_text_with(processed, config, true, language)
 }
 
-/// Same cleanup as `finish_text`, without forcing terminal punctuation mid-speech.
+/// Same cleanup as `finish_text_for_language`, without forcing terminal punctuation mid-speech.
 #[cfg(feature = "runtime")]
-pub(crate) fn finish_live_text(processed: String, config: &PostProcessConfig) -> String {
-    finish_text_with(processed, config, false)
+pub(crate) fn finish_live_text_for_language(
+    processed: String,
+    config: &PostProcessConfig,
+    language: &str,
+) -> String {
+    finish_text_with(processed, config, false, language)
 }
 
 fn finish_text_with(
     mut processed: String,
     config: &PostProcessConfig,
     terminal_punctuation: bool,
+    language: &str,
 ) -> String {
     if !config.enabled {
         return processed;
     }
 
     if config.remove_fillers {
-        processed = remove_fillers(processed);
+        processed = remove_fillers(processed, language);
     }
 
     if config.collapse_repeated_words {
@@ -81,12 +102,24 @@ fn finish_text_with(
     processed
 }
 
-/// Filler words dropped when `remove_fillers` is set.
+/// Language-neutral filler words dropped when `remove_fillers` is set.
 ///
 /// Deliberately short. "ah", "oh", "so", "like" and "you know" all carry
 /// meaning often enough that removing them would silently change what the
 /// speaker said, which is worse than leaving a filler in.
-const FILLERS: &[&str] = &["um", "uh", "uhm", "erm", "hm", "hmm", "mhm"];
+const FILLERS: &[&str] = &["uh", "uhm", "erm", "hm", "hmm", "mhm"];
+
+/// Extra fillers dropped only when the session language is explicitly English
+/// ("um" is a common preposition in German and indefinite article in Portuguese).
+const ENGLISH_ONLY_FILLERS: &[&str] = &["um"];
+
+fn is_explicit_english(language: &str) -> bool {
+    let lang = language.trim();
+    lang.eq_ignore_ascii_case("en")
+        || lang
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("en-") || p.eq_ignore_ascii_case("en_"))
+}
 
 /// The comparable core of a token: lowercased, stripped of surrounding
 /// punctuation. "Um," and "um" both reduce to "um".
@@ -100,11 +133,17 @@ fn word_core(token: &str) -> String {
 ///
 /// Only whole tokens are considered, so "hmm" goes but "hmmm" and words that
 /// merely contain a filler are left alone. Line breaks survive.
-fn remove_fillers(text: String) -> String {
+fn remove_fillers(text: String, language: &str) -> String {
+    let drop_english_only = is_explicit_english(language);
     text.split('\n')
         .map(|line| {
             line.split_whitespace()
-                .filter(|token| !FILLERS.contains(&word_core(token).as_str()))
+                .filter(|token| {
+                    let core = word_core(token);
+                    let s = core.as_str();
+                    !FILLERS.contains(&s)
+                        && !(drop_english_only && ENGLISH_ONLY_FILLERS.contains(&s))
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         })
@@ -293,8 +332,16 @@ mod tests {
     #[test]
     fn fillers_are_dropped_with_their_punctuation() {
         assert_eq!(
-            remove_fillers("Um, I think uh we should go".to_string()),
+            remove_fillers("Um, I think uh we should go".to_string(), "en"),
             "I think we should go"
+        );
+        assert_eq!(
+            remove_fillers("Ich komme um 8 Uhr uh pünktlich".to_string(), "de"),
+            "Ich komme um 8 Uhr pünktlich"
+        );
+        assert_eq!(
+            remove_fillers("Wir treffen uns um zehn".to_string(), "auto"),
+            "Wir treffen uns um zehn"
         );
     }
 
@@ -302,7 +349,7 @@ mod tests {
     fn fillers_only_match_whole_words() {
         // "humming" contains "hm"; "Umbrella" starts with "um".
         assert_eq!(
-            remove_fillers("Umbrella humming hmmm".to_string()),
+            remove_fillers("Umbrella humming hmmm".to_string(), "en"),
             "Umbrella humming hmmm"
         );
     }

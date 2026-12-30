@@ -258,9 +258,14 @@ impl SileroVad {
     fn classify(&mut self, frame: &[f32]) -> Result<(), ort::Error> {
         let raw_prob = self.calc_speech_prob(frame)?;
 
-        // Apply exponential moving average smoothing (production standard)
+        // Apply exponential moving average smoothing (production standard),
+        // but prime on speech onset so short/soft words are not damped below
+        // threshold by prior silence.
         let alpha = self.config.speech_prob_smoothing;
         self.smoothed_prob = alpha * raw_prob + (1.0 - alpha) * self.smoothed_prob;
+        if self.current_state == VadState::Silence && raw_prob > self.config.threshold {
+            self.smoothed_prob = self.smoothed_prob.max(raw_prob);
+        }
 
         // Asymmetric smoothing: use raw probability for fast onset detection,
         // smoothed probability for noise-robust continuation
@@ -618,10 +623,14 @@ impl SileroVad {
         self.current_state
     }
 
-    /// Check if currently in speech state
+    /// Check if currently in speech state (including hangover / PossibleSilence
+    /// so brief dips inside words do not shatter speech ranges or drop trailing syllables).
     #[inline]
     pub fn is_speaking(&self) -> bool {
-        self.current_state == VadState::Speech || self.current_state == VadState::PossibleSpeech
+        matches!(
+            self.current_state,
+            VadState::Speech | VadState::PossibleSpeech | VadState::PossibleSilence
+        )
     }
 
     /// Get duration of current speech if any

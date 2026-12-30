@@ -346,6 +346,105 @@ impl Default for BackendConfig {
     }
 }
 
+/// Tail padding appended to a manual-mode chunk before inference.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TailPadMode {
+    /// Do not append synthetic tail audio (models that pad internally or do not need it).
+    None,
+    /// Append quiet noise matching the chunk's ambient RMS floor (prevents log-mel CMVN cliffs).
+    AmbientFloor { seconds: f32 },
+    /// Append exact zero silence to flush streaming/transducer trailing context.
+    Zeros { seconds: f32 },
+}
+
+/// Per-backend audio slicing and padding policy for manual-mode sessions.
+///
+/// Different model families respond very differently to silence and VAD cropping:
+/// Whisper hallucinates on long dead air, Parakeet needs an ambient-floor tail pad
+/// for per-utterance CMVN, and TinyASR runs its own internal Silero VAD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManualAudioPolicy {
+    /// Crop leading and trailing non-speech audio using live VAD ranges before inference.
+    pub trim_silence: bool,
+    /// Seconds of audio kept before the first VAD hit when `trim_silence` is enabled.
+    pub lead_keep_secs: f32,
+    /// Seconds of audio kept after the last VAD hit when `trim_silence` is enabled.
+    pub tail_keep_secs: f32,
+    /// Skip chunks where live VAD detected zero speech.
+    pub skip_silent_chunks: bool,
+    /// Tail padding appended to each chunk before inference.
+    pub tail_pad: TailPadMode,
+    /// Only reuse a live preview pass on Stop when zero new audio arrived after it.
+    pub strict_preview_reuse: bool,
+}
+
+impl ManualAudioPolicy {
+    /// Previous global pipeline behavior (kept for A/B regression testing).
+    pub const fn legacy_global() -> Self {
+        Self {
+            trim_silence: true,
+            lead_keep_secs: 0.5,
+            tail_keep_secs: 1.0,
+            skip_silent_chunks: true,
+            tail_pad: TailPadMode::AmbientFloor { seconds: 0.5 },
+            strict_preview_reuse: false,
+        }
+    }
+
+    /// Whisper-family policy: generously trim long dead air that causes hallucinations,
+    /// but keep wide lead/tail margins so soft opening and closing words survive.
+    pub const fn whisper() -> Self {
+        Self {
+            trim_silence: true,
+            lead_keep_secs: 1.0,
+            tail_keep_secs: 1.5,
+            skip_silent_chunks: true,
+            tail_pad: TailPadMode::None,
+            strict_preview_reuse: true,
+        }
+    }
+
+    /// Parakeet / Granite policy: never VAD-crop user audio; append ambient-floor tail
+    /// padding so per-utterance CMVN does not hit a zero-silence log-mel cliff.
+    pub const fn cmvn_ctc() -> Self {
+        Self {
+            trim_silence: false,
+            lead_keep_secs: 0.0,
+            tail_keep_secs: 0.0,
+            skip_silent_chunks: false,
+            tail_pad: TailPadMode::AmbientFloor { seconds: 0.5 },
+            strict_preview_reuse: true,
+        }
+    }
+
+    /// Moonshine / Nemotron policy: never VAD-crop user audio; flush trailing frames
+    /// with brief silence.
+    pub const fn streaming_rnnt() -> Self {
+        Self {
+            trim_silence: false,
+            lead_keep_secs: 0.0,
+            tail_keep_secs: 0.0,
+            skip_silent_chunks: false,
+            tail_pad: TailPadMode::Zeros { seconds: 0.3 },
+            strict_preview_reuse: true,
+        }
+    }
+
+    /// Self-VAD backend policy (TinyASR): pass full user audio untouched so the model's
+    /// internal Silero VAD is not double-gated, and append clean zero silence so its
+    /// end-of-turn head sees a proper pause instead of cutting off mid-sentence with "...".
+    pub const fn self_vad() -> Self {
+        Self {
+            trim_silence: false,
+            lead_keep_secs: 0.0,
+            tail_keep_secs: 0.0,
+            skip_silent_chunks: false,
+            tail_pad: TailPadMode::Zeros { seconds: 0.6 },
+            strict_preview_reuse: true,
+        }
+    }
+}
+
 /// Backend capabilities reported by each implementation
 /// Allows UI and config validation to adapt to backend features
 #[derive(Debug, Clone)]
@@ -367,6 +466,9 @@ pub struct BackendCapabilities {
 
     /// Whether GPU acceleration is available on this system
     pub gpu_available: bool,
+
+    /// How manual-mode audio should be trimmed, skipped, and padded for this backend
+    pub manual_audio_policy: ManualAudioPolicy,
 }
 
 /// The unified transcription backend enum

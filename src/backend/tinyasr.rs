@@ -6,7 +6,7 @@
 //! custom vocabulary phrases.
 
 use crate::backend::traits::TranscriptionError;
-use crate::backend::{BackendCapabilities, BackendConfig};
+use crate::backend::{BackendCapabilities, BackendConfig, ManualAudioPolicy};
 use crate::config::CommonTranscriptionOptions;
 use std::path::{Path, PathBuf};
 
@@ -186,6 +186,7 @@ impl TinyAsrBackend {
             supported_languages: Some(self.langs.clone()),
             supports_streaming: false,
             gpu_available: false,
+            manual_audio_policy: ManualAudioPolicy::self_vad(),
         }
     }
 

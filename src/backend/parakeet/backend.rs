@@ -1,5 +1,7 @@
 use crate::backend::onnx_utils::OnnxSessionOptions;
-use crate::backend::{traits::TranscriptionError, BackendCapabilities, BackendConfig};
+use crate::backend::{
+    traits::TranscriptionError, BackendCapabilities, BackendConfig, ManualAudioPolicy,
+};
 use crate::config::{CommonTranscriptionOptions, ParakeetOptions};
 use ort::value::Tensor;
 use std::path::Path;
@@ -79,6 +81,7 @@ impl ParakeetBackend {
             gpu_available: crate::backend::backend_has_gpu_support(
                 crate::backend::BackendType::Parakeet,
             ) && self.config.gpu_enabled,
+            manual_audio_policy: ManualAudioPolicy::cmvn_ctc(),
         }
     }
 

@@ -57,8 +57,10 @@ async fn tinyasr_transcribes_sample() {
         .await
         .expect("resolve_model_path failed");
 
-    let mut cfg = BackendConfig::default();
-    cfg.gpu_enabled = false;
+    let cfg = BackendConfig {
+        gpu_enabled: false,
+        ..Default::default()
+    };
     let load_start = Instant::now();
     let backend = TinyAsrBackend::new(&model_path, &cfg).expect("TinyAsrBackend::new failed");
     println!(
@@ -108,9 +110,11 @@ async fn tinyasr_transcribes_sample() {
     );
 
     // 3. Greedy mode (beam_size = 1) + vocabulary context biasing.
-    let mut greedy_opts = CommonTranscriptionOptions::default();
-    greedy_opts.beam_size = 1;
-    greedy_opts.vocabulary = vec!["Sonori".to_string(), "NixOS".to_string()];
+    let greedy_opts = CommonTranscriptionOptions {
+        beam_size: 1,
+        vocabulary: vec!["Sonori".to_string(), "NixOS".to_string()],
+        ..Default::default()
+    };
     let t2 = Instant::now();
     let greedy_text = backend
         .transcribe(&samples, "en", &greedy_opts, 16000)

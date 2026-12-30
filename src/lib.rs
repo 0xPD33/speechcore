@@ -39,8 +39,8 @@ pub use audio_processor::AudioProcessor;
 pub use backend::traits::TranscriptionResult;
 pub use backend::{
     available_quantizations, backend_has_gpu_support, create_backend, effective_quantization,
-    supported_quantizations, BackendCapabilities, BackendConfig, BackendType, QuantOption,
-    QuantizationLevel, TranscriptionBackend, TranscriptionError,
+    supported_quantizations, BackendCapabilities, BackendConfig, BackendType, ManualAudioPolicy,
+    QuantOption, QuantizationLevel, TailPadMode, TranscriptionBackend, TranscriptionError,
 };
 #[cfg(feature = "runtime")]
 pub use backend_manager::{BackendCommand, BackendManager};
@@ -72,7 +72,9 @@ pub use state::{AudioVisualizationData, BackendStatus, BackendStatusState, Proce
 #[cfg(feature = "runtime")]
 pub use stats_reporter::StatsReporter;
 #[cfg(feature = "runtime")]
-pub use transcription_processor::TranscriptionProcessor;
+pub use transcription_processor::{
+    replay_manual_session, ManualPipelineEvalResult, TranscriptionProcessor,
+};
 pub use transcription_stats::TranscriptionStats;
 
 pub mod prelude {

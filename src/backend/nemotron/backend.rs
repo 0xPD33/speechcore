@@ -1,7 +1,7 @@
 //! Nemotron 3.5 ASR backend: offline transcription + incremental streaming.
 
 use crate::backend::traits::TranscriptionError;
-use crate::backend::{BackendCapabilities, BackendConfig};
+use crate::backend::{BackendCapabilities, BackendConfig, ManualAudioPolicy};
 use crate::config::{CommonTranscriptionOptions, NemotronOptions};
 use parking_lot::Mutex;
 use std::path::Path;
@@ -67,6 +67,7 @@ impl NemotronBackend {
             gpu_available: crate::backend::backend_has_gpu_support(
                 crate::backend::BackendType::Nemotron,
             ) && self.config.gpu_enabled,
+            manual_audio_policy: ManualAudioPolicy::streaming_rnnt(),
         }
     }
 
