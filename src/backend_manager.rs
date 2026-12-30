@@ -43,6 +43,7 @@ pub(crate) fn backend_display_name(backend: BackendType) -> &'static str {
         BackendType::Parakeet => "Parakeet",
         BackendType::Nemotron => "Nemotron",
         BackendType::Granite => "Granite",
+        BackendType::TinyAsr => "TinyASR",
     }
 }
 

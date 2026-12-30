@@ -28,6 +28,8 @@ pub mod nemotron;
 pub mod onnx_utils;
 #[cfg(feature = "backend-parakeet")]
 pub mod parakeet;
+#[cfg(feature = "backend-tinyasr")]
+pub mod tinyasr;
 pub mod traits;
 #[cfg(feature = "backend-whisper-cpp")]
 pub mod whisper_cpp;
@@ -61,6 +63,10 @@ pub enum BackendType {
     /// IBM Granite Speech 5.0 TurboCTC ONNX backend
     #[serde(alias = "granite")]
     Granite,
+
+    /// Telegram TinyASR INT4 Zipformer/Zapformer backend
+    #[serde(alias = "tinyasr", alias = "tiny-asr")]
+    TinyAsr,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -112,6 +118,7 @@ impl fmt::Display for BackendType {
             BackendType::Parakeet => write!(f, "parakeet"),
             BackendType::Nemotron => write!(f, "nemotron"),
             BackendType::Granite => write!(f, "granite"),
+            BackendType::TinyAsr => write!(f, "tiny_asr"),
         }
     }
 }
@@ -152,7 +159,7 @@ pub struct QuantOption {
 pub fn backend_has_gpu_support(backend: BackendType) -> bool {
     match backend {
         BackendType::WhisperCpp => cfg!(any(feature = "whisper-cpp-vulkan", target_os = "macos")),
-        BackendType::CTranslate2 => false,
+        BackendType::CTranslate2 | BackendType::TinyAsr => false,
         BackendType::Moonshine
         | BackendType::Parakeet
         | BackendType::Nemotron
@@ -261,6 +268,11 @@ pub fn supported_quantizations(backend: BackendType, model: &str) -> &'static [Q
         BackendType::Granite => &[QuantOption {
             level: QuantizationLevel::Medium,
             label: "INT8",
+            gpu_only: false,
+        }],
+        BackendType::TinyAsr => &[QuantOption {
+            level: QuantizationLevel::Low,
+            label: "INT4",
             gpu_only: false,
         }],
     }
@@ -383,6 +395,10 @@ pub enum TranscriptionBackend {
     /// IBM Granite Speech 5.0 TurboCTC backend
     #[cfg(feature = "backend-granite")]
     Granite(Box<granite::GraniteBackend>),
+
+    /// Telegram TinyASR INT4 Zipformer/Zapformer backend
+    #[cfg(feature = "backend-tinyasr")]
+    TinyAsr(Box<tinyasr::TinyAsrBackend>),
 }
 
 impl TranscriptionBackend {
@@ -401,13 +417,16 @@ impl TranscriptionBackend {
             TranscriptionBackend::Nemotron(_) => BackendType::Nemotron,
             #[cfg(feature = "backend-granite")]
             TranscriptionBackend::Granite(_) => BackendType::Granite,
+            #[cfg(feature = "backend-tinyasr")]
+            TranscriptionBackend::TinyAsr(_) => BackendType::TinyAsr,
             #[cfg(all(
                 not(feature = "backend-ctranslate2"),
                 not(feature = "backend-whisper-cpp"),
                 not(feature = "backend-moonshine"),
                 not(feature = "backend-parakeet"),
                 not(feature = "backend-nemotron"),
-                not(feature = "backend-granite")
+                not(feature = "backend-granite"),
+                not(feature = "backend-tinyasr")
             ))]
             _ => unreachable!("no transcription backend variants are enabled"),
         }
@@ -428,13 +447,16 @@ impl TranscriptionBackend {
             TranscriptionBackend::Nemotron(backend) => backend.capabilities(),
             #[cfg(feature = "backend-granite")]
             TranscriptionBackend::Granite(backend) => backend.capabilities(),
+            #[cfg(feature = "backend-tinyasr")]
+            TranscriptionBackend::TinyAsr(backend) => backend.capabilities(),
             #[cfg(all(
                 not(feature = "backend-ctranslate2"),
                 not(feature = "backend-whisper-cpp"),
                 not(feature = "backend-moonshine"),
                 not(feature = "backend-parakeet"),
                 not(feature = "backend-nemotron"),
-                not(feature = "backend-granite")
+                not(feature = "backend-granite"),
+                not(feature = "backend-tinyasr")
             ))]
             _ => unreachable!("no transcription backend variants are enabled"),
         }

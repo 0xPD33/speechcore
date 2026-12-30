@@ -14,7 +14,8 @@ use std::path::Path;
     not(feature = "backend-moonshine"),
     not(feature = "backend-parakeet"),
     not(feature = "backend-nemotron"),
-    not(feature = "backend-granite")
+    not(feature = "backend-granite"),
+    not(feature = "backend-tinyasr")
 ))]
 fn disabled_backend_error(feature: &str, backend: BackendType) -> TranscriptionError {
     TranscriptionError::BackendNotImplemented(format!(
@@ -46,7 +47,10 @@ pub async fn create_backend(
         not(feature = "backend-ctranslate2"),
         not(feature = "backend-whisper-cpp"),
         not(feature = "backend-moonshine"),
-        not(feature = "backend-parakeet")
+        not(feature = "backend-parakeet"),
+        not(feature = "backend-nemotron"),
+        not(feature = "backend-granite"),
+        not(feature = "backend-tinyasr")
     ))]
     let _ = model_path;
 
@@ -158,6 +162,20 @@ pub async fn create_backend(
             #[cfg(not(feature = "backend-granite"))]
             {
                 Err(disabled_backend_error("backend-granite", backend_type))
+            }
+        }
+
+        BackendType::TinyAsr => {
+            #[cfg(feature = "backend-tinyasr")]
+            {
+                let tinyasr_backend =
+                    super::tinyasr::TinyAsrBackend::new(model_path, backend_config)?;
+                Ok(TranscriptionBackend::TinyAsr(Box::new(tinyasr_backend)))
+            }
+
+            #[cfg(not(feature = "backend-tinyasr"))]
+            {
+                Err(disabled_backend_error("backend-tinyasr", backend_type))
             }
         }
     }
@@ -353,6 +371,18 @@ pub fn validate_model_path(
                         e
                     ))
                 })
+            }
+        }
+
+        BackendType::TinyAsr => {
+            #[cfg(not(feature = "backend-tinyasr"))]
+            {
+                Err(disabled_backend_error("backend-tinyasr", backend_type))
+            }
+
+            #[cfg(feature = "backend-tinyasr")]
+            {
+                super::tinyasr::TinyAsrBackend::validate_model_path(path)
             }
         }
     }

@@ -367,7 +367,8 @@ impl TranscriptionProcessor {
             not(feature = "backend-moonshine"),
             not(feature = "backend-parakeet"),
             not(feature = "backend-nemotron"),
-            not(feature = "backend-granite")
+            not(feature = "backend-granite"),
+            not(feature = "backend-tinyasr")
         ))]
         {
             let _ = backend_ref;
@@ -388,7 +389,8 @@ impl TranscriptionProcessor {
             feature = "backend-moonshine",
             feature = "backend-parakeet",
             feature = "backend-nemotron",
-            feature = "backend-granite"
+            feature = "backend-granite",
+            feature = "backend-tinyasr"
         ))]
         {
             let inference_start = Instant::now();
@@ -1125,7 +1127,8 @@ const DEFAULT_CHUNK_SECONDS: f32 = 29.0;
         feature = "backend-moonshine",
         feature = "backend-parakeet",
         feature = "backend-nemotron",
-        feature = "backend-granite"
+        feature = "backend-granite",
+        feature = "backend-tinyasr"
     )),
     allow(unused_variables)
 )]
@@ -1203,13 +1206,18 @@ fn run_backend(
         crate::backend::TranscriptionBackend::Granite(granite_backend) => {
             granite_backend.transcribe(samples, language, common_options, sample_rate)
         }
+        #[cfg(feature = "backend-tinyasr")]
+        crate::backend::TranscriptionBackend::TinyAsr(tinyasr_backend) => {
+            tinyasr_backend.transcribe(samples, language, common_options, sample_rate)
+        }
         #[cfg(not(any(
             feature = "backend-ctranslate2",
             feature = "backend-whisper-cpp",
             feature = "backend-moonshine",
             feature = "backend-parakeet",
             feature = "backend-nemotron",
-            feature = "backend-granite"
+            feature = "backend-granite",
+            feature = "backend-tinyasr"
         )))]
         _ => unreachable!("no transcription backend variants are enabled"),
     }
@@ -1239,7 +1247,9 @@ struct ManualAssembly {
 fn backend_uses_beam_size(backend_type: crate::backend::BackendType) -> bool {
     matches!(
         backend_type,
-        crate::backend::BackendType::WhisperCpp | crate::backend::BackendType::CTranslate2
+        crate::backend::BackendType::WhisperCpp
+            | crate::backend::BackendType::CTranslate2
+            | crate::backend::BackendType::TinyAsr
     )
 }
 

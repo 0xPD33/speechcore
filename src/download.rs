@@ -82,6 +82,11 @@ fn ensure_backend_available(_backend_type: BackendType) -> Result<()> {
         anyhow::bail!("Granite backend is disabled; enable speechcore feature `backend-granite`");
     }
 
+    #[cfg(not(feature = "backend-tinyasr"))]
+    if matches!(_backend_type, BackendType::TinyAsr) {
+        anyhow::bail!("TinyASR backend is disabled; enable speechcore feature `backend-tinyasr`");
+    }
+
     #[cfg(not(feature = "backend-whisper-cpp"))]
     if matches!(_backend_type, BackendType::WhisperCpp) {
         anyhow::bail!(
@@ -702,6 +707,7 @@ fn normalize_model_name(model_name: &str, backend_type: crate::backend::BackendT
         crate::backend::BackendType::Moonshine => model_name.to_string(),
         crate::backend::BackendType::Nemotron => model_name.to_string(),
         crate::backend::BackendType::Granite => model_name.to_string(),
+        crate::backend::BackendType::TinyAsr => normalize_tinyasr_model_name(model_name),
     }
 }
 
@@ -758,6 +764,9 @@ pub async fn init_all_models(
         }
         crate::backend::BackendType::Nemotron => init_nemotron_model_with_progress(None).await?,
         crate::backend::BackendType::Granite => init_granite_model_with_progress(None).await?,
+        crate::backend::BackendType::TinyAsr => {
+            init_tinyasr_model_with_progress(&normalized_model, None).await?
+        }
     };
 
     Ok((transcription_model_path, silero_model_path))
@@ -805,6 +814,9 @@ pub async fn resolve_model_path_with_progress(
             init_nemotron_model_with_progress(on_progress).await
         }
         crate::backend::BackendType::Granite => init_granite_model_with_progress(on_progress).await,
+        crate::backend::BackendType::TinyAsr => {
+            init_tinyasr_model_with_progress(&normalized, on_progress).await
+        }
     }
 }
 
@@ -1017,6 +1029,130 @@ async fn init_granite_model_with_progress(
     }
 
     Ok(model_dir)
+}
+
+const TINYASR_DEFAULT_MODEL: &str = "en-ru-uk";
+
+fn normalize_tinyasr_model_name(model_name: &str) -> String {
+    let simple = model_name.rsplit('/').next().unwrap_or(model_name).trim();
+    let stripped = simple
+        .strip_suffix(".tzf.gz")
+        .or_else(|| simple.strip_suffix(".tzf"))
+        .unwrap_or(simple);
+    let stripped = stripped.strip_prefix("tinyasr-").unwrap_or(stripped);
+    if stripped.is_empty()
+        || stripped.eq_ignore_ascii_case("tinyasr")
+        || stripped.eq_ignore_ascii_case("default")
+    {
+        TINYASR_DEFAULT_MODEL.to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+#[cfg(feature = "backend-tinyasr")]
+const TINYASR_HF_REPO: &str = "TelegramMessenger/TinyASR";
+#[cfg(feature = "backend-tinyasr")]
+const TINYASR_DIR_NAME: &str = "tinyasr";
+#[cfg(feature = "backend-tinyasr")]
+const TINYASR_LID_FILENAME: &str = "tinylid.bin";
+
+#[cfg(feature = "backend-tinyasr")]
+async fn download_and_gunzip_with_progress(
+    url: &str,
+    output_path: &Path,
+    on_progress: Option<&(dyn Fn(f64) + Send + Sync)>,
+) -> Result<()> {
+    if output_path.exists() {
+        return Ok(());
+    }
+    let gz_path = PathBuf::from(format!("{}.gz", output_path.display()));
+    download_file_with_progress(url, &gz_path, on_progress).await?;
+
+    let src = gz_path.clone();
+    let dst = output_path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let tmp_path = PathBuf::from(format!("{}.decompressing", dst.display()));
+        let gz_file = fs::File::open(&src)
+            .with_context(|| format!("Failed to open gzip archive {}", src.display()))?;
+        let mut decoder = flate2::read::GzDecoder::new(gz_file);
+        let mut out_file = fs::File::create(&tmp_path)
+            .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
+        std::io::copy(&mut decoder, &mut out_file)
+            .with_context(|| format!("Failed to decompress {}", src.display()))?;
+        std::io::Write::flush(&mut out_file)?;
+        drop(out_file);
+        fs::rename(&tmp_path, &dst).with_context(|| {
+            format!(
+                "Failed to rename {} to {}",
+                tmp_path.display(),
+                dst.display()
+            )
+        })?;
+        let _ = fs::remove_file(&src);
+        Ok(())
+    })
+    .await
+    .context("TinyASR decompression task panicked")??;
+
+    Ok(())
+}
+
+#[cfg(feature = "backend-tinyasr")]
+async fn init_tinyasr_model_with_progress(
+    pack_name: &str,
+    on_progress: Option<&(dyn Fn(f64) + Send + Sync)>,
+) -> Result<PathBuf> {
+    if pack_name.is_empty()
+        || !pack_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        anyhow::bail!("Invalid TinyASR model pack name: '{pack_name}'");
+    }
+
+    let models_dir = get_models_dir()?;
+    let tinyasr_dir = models_dir.join(TINYASR_DIR_NAME);
+    if !tinyasr_dir.exists() {
+        fs::create_dir_all(&tinyasr_dir)?;
+    }
+
+    let vad_path = tinyasr_dir.join(SILERO_MODEL_FILENAME);
+    if !is_silero_model_valid(&vad_path) {
+        let vad_url = format!(
+            "https://huggingface.co/{TINYASR_HF_REPO}/resolve/main/models/{SILERO_MODEL_FILENAME}.gz"
+        );
+        download_and_gunzip_with_progress(&vad_url, &vad_path, on_progress).await?;
+    }
+
+    let lid_path = tinyasr_dir.join(TINYASR_LID_FILENAME);
+    if !lid_path.exists() {
+        let lid_url = format!(
+            "https://huggingface.co/{TINYASR_HF_REPO}/resolve/main/models/{TINYASR_LID_FILENAME}.gz"
+        );
+        download_and_gunzip_with_progress(&lid_url, &lid_path, on_progress).await?;
+    }
+
+    let tzf_filename = format!("{pack_name}.tzf");
+    let tzf_path = tinyasr_dir.join(&tzf_filename);
+    if !tzf_path.exists() {
+        let tzf_url = format!(
+            "https://huggingface.co/{TINYASR_HF_REPO}/resolve/main/models/{tzf_filename}.gz"
+        );
+        download_and_gunzip_with_progress(&tzf_url, &tzf_path, on_progress).await?;
+    } else {
+        tracing::info!("TinyASR model already exists at: {:?}", tzf_path);
+    }
+
+    Ok(tzf_path)
+}
+
+#[cfg(not(feature = "backend-tinyasr"))]
+async fn init_tinyasr_model_with_progress(
+    _pack_name: &str,
+    _on_progress: Option<&(dyn Fn(f64) + Send + Sync)>,
+) -> Result<PathBuf> {
+    anyhow::bail!("TinyASR backend is disabled; enable speechcore feature `backend-tinyasr`")
 }
 
 /// Download a whisper.cpp GGML model file

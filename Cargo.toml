@@ -32,6 +32,8 @@ chrono = "0.4"
 num_cpus = "1"
 whisper-rs = { version = "0.16", optional = true }
 tokenizers = { version = "0.22", optional = true }
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84", optional = true }
+flate2 = { version = "1", optional = true }
 tracing = "0.1"
 
 [dev-dependencies]
@@ -51,6 +53,7 @@ all-backends = [
     "backend-parakeet",
     "backend-nemotron",
     "backend-granite",
+    "backend-tinyasr",
     "backend-whisper-cpp",
 ]
 audio-capture = ["dep:portaudio"]
@@ -63,6 +66,7 @@ backend-moonshine = ["dep:ort", "dep:ndarray", "dep:serde_json", "dep:tokenizers
 backend-parakeet = ["dep:ort", "dep:ndarray", "dep:rustfft"]
 backend-nemotron = ["dep:ort", "dep:ndarray", "dep:rustfft", "model-downloads"]
 backend-granite = ["dep:ort", "dep:ndarray", "dep:tokenizers", "model-downloads"]
+backend-tinyasr = ["dep:tinyasr", "dep:flate2", "model-downloads"]
 backend-whisper-cpp = ["dep:whisper-rs", "model-downloads"]
 # Optional whisper.cpp acceleration (opt-in; base backend builds plain CPU so it
 # works on systems without the Vulkan SDK / OpenBLAS).
